@@ -76,6 +76,8 @@ pub struct Keyring {
     derived_flag: Option<PathBuf>,
     /// Whether the flag was set at start or at the last index write.
     index_derived: bool,
+    /// The last index write failed: the next change writes it again.
+    index_unsaved: bool,
     /// Index entries of items whose cipher is now blob-encrypted (cannot be
     /// inspected): kept, locked, until the cipher is gone or trashed.
     held: Vec<IndexedItem>,
@@ -145,6 +147,7 @@ impl Keyring {
             index_path,
             derived_flag,
             index_derived,
+            index_unsaved: false,
             held: Vec::new(),
             cipher_of: BTreeMap::new(),
         }
@@ -292,14 +295,15 @@ impl Keyring {
         if self.collection_locked(&item.collection) {
             return false;
         }
+        let reindex = indexed(Some(&item)) != indexed(self.items.get(&item.id));
         self.items.insert(item.id.clone(), item);
-        self.save_index();
+        self.save_index_if(reindex);
         true
     }
 
     pub fn remove(&mut self, id: &str) -> Option<ItemData> {
         let r = self.items.remove(id);
-        self.save_index();
+        self.save_index_if(indexed(r.as_ref()).is_some());
         r
     }
 
@@ -326,11 +330,24 @@ impl Keyring {
         self.save_index();
     }
 
+    /// Whether this device wants derived attributes in the index now.
+    fn derived_wanted(&self) -> bool {
+        self.derived_flag.as_deref().is_some_and(crate::config::flag_set)
+    }
+
+    /// Writes the index when `changed`, when the device flag moved since the
+    /// last write, or when that write failed: a write covers every item.
+    fn save_index_if(&mut self, changed: bool) {
+        if changed || self.index_unsaved || self.derived_wanted() != self.index_derived {
+            self.save_index();
+        }
+    }
+
     fn save_index(&mut self) {
         if !self.unlocked {
             return;
         }
-        self.index_derived = self.derived_flag.as_deref().is_some_and(crate::config::flag_set);
+        self.index_derived = self.derived_wanted();
         let items = self
             .items
             .values()
@@ -361,15 +378,24 @@ impl Keyring {
         self.index.items = items;
         self.index.collections = collections;
         if let Some(path) = &self.index_path {
-            write_index(path, &self.index);
+            self.index_unsaved = !write_index(path, &self.index);
         }
     }
 }
 
-fn write_index(path: &std::path::Path, index: &LockedIndexFile) {
-    if let Err(e) = crate::fsutil::write_json_private(path, index) {
+/// What the locked index stores of an item (its cipher only changes in
+/// `load`); nothing of a session item.
+fn indexed(item: Option<&ItemData>) -> Option<(&str, &Attributes)> {
+    item.filter(|i| i.collection != SESSION_COLLECTION).map(|i| (i.collection.as_str(), &i.attributes))
+}
+
+/// Returns whether the index was written; a failure is logged.
+fn write_index(path: &std::path::Path, index: &LockedIndexFile) -> bool {
+    let saved = crate::fsutil::write_json_private(path, index);
+    if let Err(e) = &saved {
         tracing::warn!("could not save the locked index: {e}");
     }
+    saved.is_ok()
 }
 
 #[cfg(test)]
@@ -629,6 +655,60 @@ mod tests {
         assert_eq!(hashes_on_disk(&path), 2);
         assert!(off.search(&q(&[("bwss:name", "GitHub")]), None).1.is_empty());
         assert_eq!(off.search(&q(&[("service", "gh")]), None).1.len(), 1, "the rest of the index is kept");
+    }
+
+    #[test]
+    fn the_index_is_written_only_when_what_it_stores_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.json");
+        let flag = dir.path().join("derive-on");
+        let mut k = Keyring::new(Some(path.clone()), Some(flag.clone()));
+        let work = collection("work", "Work");
+        k.load(Snapshot { collections: vec![work], items: vec![derived_item()], ..Default::default() });
+        let new_secret = ItemData {
+            label: "renamed".into(),
+            secret: Zeroizing::new(b"new".to_vec()),
+            acl: vec!["/usr/bin/git".into()],
+            modified: 2,
+            ..derived_item()
+        };
+        assert!(!writes(&mut k, &path, |k| assert!(k.upsert(new_secret.clone()))), "a new secret, label and ACL");
+        assert!(!writes(&mut k, &path, |k| assert!(k.upsert(item("tmp", SESSION_COLLECTION, &[("k", "v")])))));
+        assert!(!writes(&mut k, &path, |k| assert!(k.upsert(item("tmp", SESSION_COLLECTION, &[("k", "w")])))));
+        assert!(!writes(&mut k, &path, |k| assert!(k.remove("tmp").is_some())), "a session item");
+        assert!(!writes(&mut k, &path, |k| assert!(k.remove("nope").is_none())));
+
+        assert!(writes(&mut k, &path, |k| assert!(k.upsert(item("b", "login", &[("service", "gl")])))), "a new item");
+        assert!(
+            writes(&mut k, &path, |k| assert!(k.upsert(item("b", "login", &[("service", "x")])))),
+            "its attributes"
+        );
+        assert!(writes(&mut k, &path, |k| assert!(k.upsert(item("b", "work", &[("service", "x")])))), "its collection");
+        assert!(writes(&mut k, &path, |k| assert!(k.remove("b").is_some())), "a removed item");
+
+        // The device flag takes effect at the next change, whatever it changes (§7).
+        std::fs::write(&flag, "on\n").unwrap();
+        assert!(writes(&mut k, &path, |k| assert!(k.upsert(new_secret.clone()))));
+        assert_eq!(hashes_on_disk(&path), 5);
+        std::fs::remove_file(&flag).unwrap();
+        assert!(writes(&mut k, &path, |k| assert!(k.upsert(new_secret.clone()))));
+        assert_eq!(hashes_on_disk(&path), 2);
+        assert!(!writes(&mut k, &path, |k| assert!(k.upsert(new_secret.clone()))), "once");
+
+        // A write that failed is made up for at the next change.
+        std::fs::create_dir(&path).unwrap();
+        k.upsert(item("b", "login", &[]));
+        std::fs::remove_dir(&path).unwrap();
+        k.upsert(new_secret);
+        assert_eq!(read_json(&path)["items"].as_array().unwrap().len(), 2);
+    }
+
+    /// Whether `step` writes the index at `path`: the file is taken away
+    /// first, so only a write brings it back.
+    fn writes(k: &mut Keyring, path: &std::path::Path, step: impl FnOnce(&mut Keyring)) -> bool {
+        let _ = std::fs::remove_file(path);
+        step(k);
+        path.exists()
     }
 
     #[test]
