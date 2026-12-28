@@ -6,10 +6,12 @@ use std::sync::Arc;
 use zbus::{OwnedObjectPath, OwnedVariant, Variant, interface, message::Header, object_server::SignalEmitter};
 use zeroize::Zeroizing;
 
+use crate::backend::runner::own_attributes;
 use crate::daemon::{
     Daemon, NewItem, OpenSession, PROMPTS_PER_OWNER, PromptEntry, PromptSlot, SERVICE_PATH, SResult, SecretError,
     WireSecret, collection_path, emitter, item_path, no_prompt, op, parse_path, prompt_slot,
 };
+use crate::fields::PREFIX;
 use crate::model::{Attributes, LOGIN_COLLECTION, SESSION_COLLECTION};
 use crate::session::Session;
 use crate::sync::lock;
@@ -410,7 +412,13 @@ impl ItemObj {
         value: HashMap<String, String>,
         #[zbus(header)] header: Option<Header<'_>>,
     ) -> zbus::fdo::Result<()> {
-        self.edit(header, "change", move |i| i.attributes = value.into_iter().collect()).await
+        // The derived `bwss:*` attributes stay the item's own; the caller's are ignored (§5.3).
+        let own = own_attributes(&value.into_iter().collect());
+        let set = move |i: &mut crate::model::ItemData| {
+            i.attributes.retain(|k, _| k.starts_with(PREFIX));
+            i.attributes.extend(own);
+        };
+        self.edit(header, "change", set).await
     }
 
     #[zbus(property)]
@@ -1156,5 +1164,23 @@ mod tests {
         assert_eq!(got.header().signature().to_string_no_parens(), "a{o(oayays)}");
         let secrets: HashMap<OwnedObjectPath, WireSecret> = got.body().deserialize().unwrap();
         assert_eq!(secrets.get(&item), Some(&wire_secret(&session, b"two")));
+    }
+
+    #[tokio::test]
+    async fn setting_the_attributes_keeps_the_derived_ones() {
+        let (d, peer) = daemon_on_a_socket(&[]).await;
+        let (_, item) = session_item(&d, &peer, b"s").await;
+        let id = parse_path(item.as_str()).unwrap().1.unwrap();
+        let planted = [("k", "new"), ("bwss:id", "stolen"), ("bwss:name", "GitHub")];
+        let value = Variant::from(HashMap::from(planted));
+        call(&peer, item.as_str(), "org.freedesktop.DBus.Properties", "Set", &(ITEM, "Attributes", value)).await;
+        let set = d.keyring.lock().await.item(&id).unwrap().attributes.clone();
+        assert_eq!(set, [("k", "new"), ("bwss:id", &id)].map(|(k, v)| (k.to_owned(), v.to_owned())).into());
+        let found = |k: &str, v: &str| (HashMap::from([(k.to_owned(), v.to_owned())]),);
+        for (query, expected) in [(found("bwss:id", &id), vec![item]), (found("bwss:id", "stolen"), vec![])] {
+            let reply = call(&peer, SERVICE_PATH, SERVICE, "SearchItems", &query).await;
+            let (unlocked, _): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) = reply.body().deserialize().unwrap();
+            assert_eq!(unlocked, expected);
+        }
     }
 }

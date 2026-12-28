@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 
 use crate::acl::{CallerKind, Identities};
 use crate::acl_confirm::{ConfirmSet, Mark};
+use crate::backend::runner::own_attributes;
 use crate::backend::{AclTrust, Backend, BackendError, question_text};
 use crate::config::{AclMode, Config};
 use crate::dbus::{CollectionObj, ItemObj, ServiceObj};
@@ -112,11 +113,6 @@ fn locked_during_write() -> SecretError {
 }
 
 pub type SResult<T> = Result<T, SecretError>;
-
-/// The attributes an app set: derived ones (`bwss:*`, design §3.2) left out.
-fn own_attributes(a: &Attributes) -> Attributes {
-    a.iter().filter(|(k, _)| !k.starts_with("bwss:")).map(|(k, v)| (k.clone(), v.clone())).collect()
-}
 
 /// What a secret looks like on the wire: (session, parameters, value, content type).
 pub type WireSecret = (OwnedObjectPath, Vec<u8>, Vec<u8>, String);
