@@ -6,7 +6,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use dybw_core::vault::write::HistoryAnswer;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use zeroize::Zeroizing;
 
@@ -55,10 +55,16 @@ pub struct Prompter {
     guard: Option<Guard>,
 }
 
+/// The longest line of the protocol: 1000 bytes and its line end.
+const LINE_MAX: usize = 1002;
+
 struct Conversation {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    stdout: ChildStdout,
+    /// What was read and not used yet. It never grows past the `LINE_MAX`
+    /// bytes it starts with, as that would leave a copy of the PIN behind.
+    unread: Zeroizing<Vec<u8>>,
 }
 
 /// Characters that are not controls but still change what text looks like:
@@ -127,7 +133,21 @@ fn unescape(s: &str) -> Zeroizing<String> {
         out.push(c);
         i += 1;
     }
-    Zeroizing::new(String::from_utf8_lossy(&out).into_owned())
+    // As `from_utf8_lossy`, with room for a U+FFFD per byte so that it never grows.
+    let mut text = Zeroizing::new(String::with_capacity(out.len() * 3));
+    for chunk in out.utf8_chunks() {
+        text.push_str(chunk.valid());
+        text.push_str(if chunk.invalid().is_empty() { "" } else { "\u{fffd}" });
+    }
+    text
+}
+
+/// `a` and `b` in one string that never grows.
+fn join(a: &str, b: &str) -> Zeroizing<String> {
+    let mut joined = Zeroizing::new(String::with_capacity(a.len() + b.len()));
+    joined.push_str(a);
+    joined.push_str(b);
+    joined
 }
 
 /// A failed read from or write to the prompter.
@@ -150,22 +170,39 @@ impl Conversation {
             .spawn()
             .map_err(|e| PromptError::Spawn(program.to_owned(), e))?;
         let stdin = child.stdin.take().ok_or(PromptError::Protocol("no stdin".into()))?;
-        let stdout = BufReader::new(child.stdout.take().ok_or(PromptError::Protocol("no stdout".into()))?);
-        let mut c = Conversation { child, stdin, stdout };
+        let stdout = child.stdout.take().ok_or(PromptError::Protocol("no stdout".into()))?;
+        let unread = Zeroizing::new(Vec::with_capacity(LINE_MAX));
+        let mut c = Conversation { child, stdin, stdout, unread };
         match c.read_reply().await? {
             Reply::Ok(_) => Ok(c),
             Reply::Err(e) => Err(PromptError::Protocol(format!("greeting: {e}"))),
         }
     }
 
+    /// The next line with its line end. A last line without one is cut off, so
+    /// it counts as the end of the output.
+    async fn read_line(&mut self) -> Result<Zeroizing<Vec<u8>>, PromptError> {
+        loop {
+            if let Some(end) = self.unread.iter().position(|&b| b == b'\n') {
+                return Ok(Zeroizing::new(self.unread.drain(..=end).collect()));
+            }
+            let room = LINE_MAX - self.unread.len();
+            if room == 0 {
+                return Err(PromptError::Protocol("a line is too long".into()));
+            }
+            // `take`, as the vector may have been given more than it asked for.
+            let mut stdout = (&mut self.stdout).take(room as u64);
+            if stdout.read_buf(&mut *self.unread).await.map_err(io_error)? == 0 {
+                return Err(PromptError::Protocol("prompter exited".into()));
+            }
+        }
+    }
+
     async fn read_reply(&mut self) -> Result<Reply, PromptError> {
         let mut data: Option<Zeroizing<String>> = None;
         loop {
-            let mut line = Zeroizing::new(String::new());
-            let n = self.stdout.read_line(&mut line).await.map_err(io_error)?;
-            if n == 0 {
-                return Err(PromptError::Protocol("prompter exited".into()));
-            }
+            let line = self.read_line().await?;
+            let line = std::str::from_utf8(&line).map_err(|e| PromptError::Protocol(e.to_string()))?;
             let line = line.trim_end_matches(['\r', '\n']);
             if line == "OK" || line.starts_with("OK ") {
                 return Ok(Reply::Ok(data));
@@ -176,7 +213,7 @@ impl Conversation {
             if let Some(d) = line.strip_prefix("D ") {
                 let chunk = unescape(d);
                 data = Some(match data.take() {
-                    Some(prev) => Zeroizing::new(format!("{}{}", prev.as_str(), chunk.as_str())),
+                    Some(prev) => join(&prev, &chunk),
                     None => chunk,
                 });
             }
@@ -350,6 +387,50 @@ mod tests {
     async fn a_pin_in_several_data_lines_is_joined_and_status_lines_are_ignored() {
         let pin = scripted("chunked_pin.sh", LONG).password("d", None).await;
         assert_eq!(pin.ok().flatten().as_deref().map(String::as_str), Some("abc100%"));
+    }
+
+    /// A conversation just started with a pinentry from `tests/fixtures/pinentry/`.
+    async fn conversation(name: &str) -> Conversation {
+        scripted(name, LONG).start().await.unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// The data of the next reply, which must be an OK.
+    async fn data(c: &mut Conversation) -> Zeroizing<String> {
+        let reply = c.read_reply().await.unwrap_or_else(|e| panic!("{e}"));
+        let Reply::Ok(Some(data)) = reply else { panic!("not an OK with data") };
+        data
+    }
+
+    #[tokio::test]
+    async fn replies_that_do_not_line_up_with_the_writes_are_split_in_one_buffer() {
+        let mut c = conversation("split_replies.sh").await;
+        let buffer = c.unread.as_ptr();
+        assert_eq!(*data(&mut c).await, "ab", "sent together with the greeting");
+        assert_eq!(*data(&mut c).await, "cdef", "a line in two pieces");
+        assert_eq!(c.unread.as_ptr(), buffer, "never moved, so no copy of the PIN is left behind");
+    }
+
+    #[tokio::test]
+    async fn a_line_is_at_most_as_long_as_the_protocol_allows() {
+        let mut c = conversation("long_line.sh").await;
+        let (buffer, capacity) = (c.unread.as_ptr(), c.unread.capacity());
+        assert_eq!(data(&mut c).await.len(), 998);
+        assert_eq!(error_of(c.read_reply().await).as_deref(), Some("prompter protocol error: a line is too long"));
+        assert_eq!((c.unread.as_ptr(), c.unread.capacity()), (buffer, capacity), "the buffer never grew");
+    }
+
+    #[tokio::test]
+    async fn a_reply_cut_off_before_its_line_end_is_no_answer() {
+        let p = scripted("cut_off.sh", LONG);
+        assert_eq!(error_of(p.confirm("d", false).await).as_deref(), Some("prompter protocol error: prompter exited"));
+    }
+
+    #[test]
+    fn bytes_that_are_not_text_become_replacement_characters_without_growing() {
+        let text = unescape("a%FF%FEb%C3%A9");
+        assert_eq!(*text, "a\u{fffd}\u{fffd}b\u{e9}");
+        assert_eq!(text.capacity(), 3 * 6, "still what it started with");
+        assert_eq!(*join("a", "b"), "ab");
     }
 
     #[tokio::test]
