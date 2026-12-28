@@ -701,6 +701,10 @@ mod tests {
         std::fs::remove_dir(&path).unwrap();
         k.upsert(new_secret);
         assert_eq!(read_json(&path)["items"].as_array().unwrap().len(), 2);
+
+        // Locked, the items are gone from memory: a write would empty the index.
+        k.lock();
+        assert!(!writes(&mut k, &path, |k| k.set_collection_label("work", "Office")));
     }
 
     /// Whether `step` writes the index at `path`: the file is taken away
