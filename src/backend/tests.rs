@@ -2492,6 +2492,22 @@ async fn a_worker_that_locks_after_a_panic_locks_the_daemon() {
     daemon_locks(&d).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panic_locks_the_daemon_while_a_request_is_in_flight() {
+    let (fake, d, b, _dir) = daemon_on_the_worker().await;
+    let mut gate = Gate::hold(&fake, "GET", "/api/accounts/revision-date");
+    let refreshing = tokio::spawn({
+        let b = b.clone();
+        async move { b.refresh().await }
+    });
+    gate.arrived().await;
+    // The vault's own lock waits for that request; the daemon does not.
+    assert!(b.panic_for_test(false).await.is_err());
+    daemon_locks(&d).await;
+    gate.open();
+    assert!(refreshing.await.unwrap().is_err());
+}
+
 #[tokio::test]
 async fn a_worker_that_stops_locks_the_daemon() {
     let (_fake, d, b, _dir) = daemon_on_the_worker().await;

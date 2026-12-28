@@ -94,8 +94,8 @@ impl Worker {
     /// Serves commands until every handle is dropped. Each command runs as a
     /// task of its own, so a `lock` is handled between two awaits of a running
     /// unlock or flush, and a panic stays inside its task: the vault is then
-    /// locked, `locked` marked so the daemon locks its keyring too, and the
-    /// worker goes on. If that lock panics too, the worker stops: its tasks
+    /// locked, `locked` marked before and after so the daemon locks its keyring
+    /// too, and the worker goes on. If that lock panics too, the worker stops: its tasks
     /// and the vault are dropped, every call fails, and `locked` closes.
     fn run(self, runtime: &tokio::runtime::Runtime, mut inbox: mpsc::Receiver<Command>, locked: watch::Sender<()>) {
         let local = tokio::task::LocalSet::new();
@@ -109,6 +109,8 @@ impl Worker {
                     let task = tokio::task::spawn_local(serve(vault.clone(), command));
                     if task.await.is_err_and(|e| e.is_panic()) {
                         tracing::error!("a vault command panicked; the vault and the keyring are locked");
+                        // Now, as the lock may wait for a request in flight: the daemon serves nothing meanwhile.
+                        locked.send_replace(());
                         let locking = async move {
                             #[cfg(test)]
                             if PANIC_AGAIN.take() {
@@ -121,6 +123,7 @@ impl Worker {
                             tracing::error!("locking the vault after a panic panicked too; the vault worker stops");
                             stop.notify_one();
                         }
+                        // Again, for an unlock that came in while this lock waited.
                         locked.send_replace(());
                     }
                 });

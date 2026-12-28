@@ -295,7 +295,7 @@ pub struct Daemon {
     /// Where this device's ACL confirmations are kept (`None`: memory only).
     acl_state_path: OnceLock<PathBuf>,
     /// This device's ACL confirmations; loaded on first use after an unlock,
-    /// dropped at lock with the key that seals them.
+    /// dropped at every lock and unlock with the key that seals them.
     confirmed: Mutex<Option<ConfirmSet>>,
     /// Test seam: while set, adding a session or prompt object to the bus
     /// waits at it, so a test can make the client leave in between.
@@ -488,12 +488,14 @@ impl Daemon {
     pub async fn unlock_with_password(self: &Arc<Self>, password: &str) -> Result<(), BackendError> {
         let locks = self.locks.load(Ordering::SeqCst);
         let snap = self.backend.unlock(password).await?;
+        // The user key may be a new one: nothing decided under the old one counts (ADR 0023).
+        *self.confirmed.lock().await = None;
         let mut keyring = self.keyring.lock().await;
         // A lock came in while the backend unlocked: it wins. Checked under
         // the keyring, so a later lock finds this unlock done and undoes it.
         if self.locks.load(Ordering::SeqCst) != locks {
             drop((keyring, snap));
-            self.backend.lock().await;
+            self.forget_keys().await;
             return Err(BackendError::Locked);
         }
         let diff = keyring.load(snap);
@@ -667,14 +669,19 @@ impl Daemon {
             before
         };
         // Even when the keyring is not unlocked: an unlock in flight may hold keys.
-        self.backend.lock().await;
-        // After the backend forgot its keys, so no reader can open the set again.
-        *self.confirmed.lock().await = None;
+        self.forget_keys().await;
         let Some(before) = before else { return };
         let after: BTreeSet<(String, String)> = self.keyring.lock().await.item_refs().into_iter().collect();
         let diff = Diff { deleted: before.into_iter().filter(|r| !after.contains(r)).collect(), ..Default::default() };
         self.publish(diff).await;
         tracing::info!("keyring locked");
+    }
+
+    /// Makes the backend forget its keys, and drops the confirmation set with
+    /// its own: after the backend, so no reader can open the set again.
+    async fn forget_keys(&self) {
+        self.backend.lock().await;
+        *self.confirmed.lock().await = None;
     }
 
     /// Locks the keyring whenever `locks` is marked or closes: the backend
@@ -843,15 +850,16 @@ impl Daemon {
     /// Runs `f` on this device's confirmation set, opening it if needed.
     /// `Ok(None)` when the backend's lines need no confirmation. The key is
     /// asked for under the set's lock, so a lock in between cannot leave a
-    /// set open behind it.
+    /// set open behind it. An open set is used without asking the backend,
+    /// which may be busy for long: it is valid until `forget_keys` or the
+    /// next unlock drops it, and a locked keyring has no item to decide about.
     async fn with_confirmations<R>(&self, f: impl FnOnce(&mut ConfirmSet) -> R) -> Result<Option<R>, BackendError> {
         let mut guard = self.confirmed.lock().await;
-        let key = match self.backend.acl_trust().await? {
-            AclTrust::Local => return Ok(None),
-            AclTrust::PerDevice(key) => key,
-        };
-        let set = guard.get_or_insert_with(|| ConfirmSet::open(self.acl_state_path.get().cloned(), key));
-        Ok(Some(f(set)))
+        if guard.is_none() {
+            let AclTrust::PerDevice(key) = self.backend.acl_trust().await? else { return Ok(None) };
+            *guard = Some(ConfirmSet::open(self.acl_state_path.get().cloned(), key));
+        }
+        Ok(guard.as_mut().map(f))
     }
 
     /// The state of `caller`'s line in the item on this device. When the line
@@ -1489,7 +1497,15 @@ mod tests {
         let (d, backend, unlocking) = daemon_with_a_gated_unlock();
         backend.entered.notified().await;
         d.lock().await;
+        *d.confirmed.lock().await = Some(foreign_set(GIT));
+        let keyring = d.keyring.lock().await;
         backend.release.notify_one();
+        while d.confirmed.lock().await.is_some() {
+            tokio::task::yield_now().await;
+        }
+        // A write that ends now opens the set again: the backend is not locked yet.
+        *d.confirmed.lock().await = Some(foreign_set(GIT));
+        drop(keyring);
         assert!(matches!(unlocking.await.unwrap(), Err(BackendError::Locked)));
         let k = d.keyring.lock().await;
         assert!(!k.is_unlocked());
@@ -1498,6 +1514,44 @@ mod tests {
         // The backend's own unlock finished after the lock: it is locked again.
         assert_eq!(backend.locks.load(Ordering::Relaxed), 2);
         assert!(matches!(backend.inner.acl_trust().await, Err(BackendError::Locked)));
+        assert!(d.confirmed.lock().await.is_none(), "and no set stays open with its key");
+    }
+
+    /// A set under a key of its own that confirms `caller`'s line in item "x".
+    fn foreign_set(caller: &str) -> ConfirmSet {
+        let key = dybw_core::crypto::SymmetricKey::generate(&crate::core_ports::random::OsRandom).unwrap();
+        let mut set = ConfirmSet::open(None, key);
+        set.set("x", caller, Mark::Confirmed);
+        set
+    }
+
+    #[tokio::test]
+    async fn an_open_set_is_used_without_asking_the_backend() {
+        let state = tempfile::tempdir().unwrap();
+        let pin = ScriptedPinentry::new(true);
+        let (d, backend) = synced_daemon_and_backend(&[GIT], pin.prompter(), state.path()).await;
+        // As while the vault is rebuilt: a call to the backend would not get through.
+        backend.failing_trust.store(true, Ordering::Relaxed);
+        d.authorize(GIT, "x", "read").await.unwrap();
+        d.authorize(GIT, "x", "read").await.unwrap();
+        assert_eq!(pin.confirms(), 1, "confirmed, then remembered");
+        // Locked, no decision is made from it, and it goes with its key.
+        d.lock().await;
+        assert_eq!(err(d.authorize(GIT, "x", "read").await), r#"IsLocked("the item is locked")"#);
+        assert!(d.confirmed.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_unlock_never_uses_a_set_from_before_it() {
+        // An unlock can overtake the rest of a slow lock, with a new user key.
+        let state = tempfile::tempdir().unwrap();
+        let pin = ScriptedPinentry::new(false);
+        let d = synced_daemon(&[GIT], pin.prompter(), state.path()).await;
+        d.lock().await;
+        *d.confirmed.lock().await = Some(foreign_set(GIT));
+        d.unlock_with_password("pw").await.unwrap();
+        assert!(d.authorize(GIT, "x", "read").await.is_err());
+        assert_eq!(pin.confirms(), 1, "asked again under the new key");
     }
 
     #[tokio::test]
@@ -2297,17 +2351,18 @@ mod tests {
         let pin = ScriptedPinentry::new(true);
         let (d, backend) = synced_daemon_and_backend(&[GIT], pin.prompter(), state.path()).await;
         d.authorize(GIT, "x", "read").await.unwrap();
-        let mark = || async { d.confirmed.lock().await.as_ref().map(|s| s.mark("x", GIT)) };
-        assert_eq!(mark().await, Some(Mark::Confirmed));
-        // Another device takes the line out, and the decisions cannot be opened.
+        // Another device takes the line out while this one is locked, and the
+        // decisions cannot be opened at the unlock.
         set_stored_acl(&d, &[]).await;
+        d.lock().await;
         backend.failing_trust.store(true, Ordering::Relaxed);
-        d.refresh().await;
+        d.unlock_with_password("pw").await.unwrap();
         assert!(d.keyring.lock().await.item("x").unwrap().acl.is_empty(), "the item itself is current");
-        assert_eq!(mark().await, Some(Mark::Confirmed), "not pruned");
+        assert!(d.confirmed.lock().await.is_none(), "not pruned");
         backend.failing_trust.store(false, Ordering::Relaxed);
         d.refresh().await;
-        assert_eq!(mark().await, Some(Mark::None), "pruned once it can be");
+        let mark = d.confirmed.lock().await.as_ref().map(|s| s.mark("x", GIT));
+        assert_eq!(mark, Some(Mark::None), "pruned once it can be");
     }
 
     #[tokio::test]

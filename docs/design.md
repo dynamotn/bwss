@@ -451,6 +451,10 @@ changing are never clobbered. Then:
     or opened with `K` (another account, damage) reads as empty and is
     never overwritten; decisions then stay in memory until the daemon
     exits, with a warning in the log.
+  - The opened set stays in memory while the keyring is unlocked, so a
+    check never waits for the vault. Every lock drops it with its key, and
+    so does every unlock, before the new items show: a decision under an
+    earlier user key never counts.
   - The memory backend's items never leave the daemon, so its lines count
     without confirmation.
 - `bwss acl off` disables checks on this device (gnome-keyring
