@@ -279,7 +279,8 @@ pub struct Daemon {
     pub sessions: std::sync::Mutex<HashMap<String, Arc<OpenSession>>>,
     /// Outstanding prompt objects.
     pub prompts: std::sync::Mutex<Vec<PromptEntry>>,
-    registered: Mutex<BTreeSet<String>>,
+    /// The paths of the exported collections and items.
+    pub registered: Mutex<BTreeSet<String>>,
     counter: AtomicU64,
     /// Bumped by every `lock`: an unlock that saw it change meanwhile is dropped.
     locks: AtomicU64,
@@ -395,6 +396,9 @@ impl Daemon {
 
     /// Makes the exported objects match the keyring.
     pub async fn sync_objects(self: &Arc<Self>) -> zbus::Result<()> {
+        // Taken before the keyring is read: an older reading applied after a
+        // newer one would take a new item off the bus again.
+        let mut registered = self.registered.lock().await;
         let (collections, items) = {
             let k = self.keyring.lock().await;
             (k.collections().map(|c| c.id.clone()).collect::<Vec<_>>(), k.item_refs())
@@ -408,7 +412,6 @@ impl Daemon {
             wanted.insert(item_path(c, i));
         }
         let server = self.conn().object_server();
-        let mut registered = self.registered.lock().await;
         for path in registered.difference(&wanted).cloned().collect::<Vec<_>>() {
             match parse_path(&path) {
                 Some((_, Some(_))) => {
@@ -420,7 +423,7 @@ impl Daemon {
             }
             registered.remove(&path);
         }
-        for path in wanted.difference(&registered.clone()).cloned().collect::<Vec<_>>() {
+        for path in wanted.difference(&registered).cloned().collect::<Vec<_>>() {
             // Every wanted path was made by collection_path or item_path.
             let Some((c, item)) = parse_path(&path) else { continue };
             match item {
@@ -436,11 +439,28 @@ impl Daemon {
         Ok(())
     }
 
+    /// Whether every object `diff` calls for is on the bus already: nothing
+    /// came or went, and the task that created a changed item has added it.
+    async fn objects_match(&self, diff: &Diff) -> bool {
+        let Diff { created, changed, deleted, collections_created, collections_deleted } = diff;
+        if !(created.is_empty()
+            && deleted.is_empty()
+            && collections_created.is_empty()
+            && collections_deleted.is_empty())
+        {
+            return false;
+        }
+        let registered = self.registered.lock().await;
+        changed.iter().all(|(c, i)| registered.contains(&item_path(c, i)))
+    }
+
     /// Updates exported objects and tells clients what changed.
     pub async fn publish(self: &Arc<Self>, diff: Diff) {
         // No bus yet (tests): nothing to export or signal.
         let Some(conn) = self.conn.get() else { return };
-        if let Err(e) = self.sync_objects().await {
+        if !self.objects_match(&diff).await
+            && let Err(e) = self.sync_objects().await
+        {
             tracing::warn!("could not update D-Bus objects: {e}");
         }
         let service = emitter(conn, SERVICE_PATH);

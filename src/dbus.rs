@@ -1119,6 +1119,49 @@ mod tests {
         assert_eq!(next_signal(&mut signals).await, ("ItemDeleted".into(), mail.to_string()));
     }
 
+    #[tokio::test]
+    async fn a_changed_item_does_not_walk_every_object_again() {
+        let (d, _peer) = daemon_on_a_socket(&[]).await;
+        let git = "/usr/bin/git";
+        let wifi = d.create_item(LOGIN_COLLECTION, item("wifi"), git).await.unwrap();
+        let wifi_id = parse_path(wifi.as_str()).unwrap().1.unwrap();
+        // An item whose creator has not put it on the bus yet: only a walk finds it.
+        let mut mail = d.keyring.lock().await.item(&wifi_id).cloned().unwrap();
+        mail.id = "mail".into();
+        d.keyring.lock().await.upsert(mail);
+        let mail = item_path(LOGIN_COLLECTION, "mail");
+        d.update_item(&wifi_id, |i| i.label = "Wi-Fi".into()).await.unwrap();
+        assert!(!on_bus::<ItemObj>(&d, &mail).await, "no walk");
+        // Its own change does add it: the client is told about an object that is there.
+        d.update_item("mail", |i| i.label = "Mail".into()).await.unwrap();
+        assert!(on_bus::<ItemObj>(&d, &mail).await);
+    }
+
+    #[tokio::test]
+    async fn a_walk_that_waited_for_a_newer_one_keeps_its_objects() {
+        let (d, _peer) = daemon_on_a_socket(&[]).await;
+        d.create_item(SESSION_COLLECTION, item("wifi"), "/usr/bin/git").await.unwrap();
+        let mut registered = d.registered.lock().await;
+        let waiting = tokio::spawn({
+            let d = d.clone();
+            async move { d.sync_objects().await }
+        });
+        tokio::task::yield_now().await;
+        // Meanwhile the newer walk adds an item.
+        let mut mail = {
+            let k = d.keyring.lock().await;
+            k.item(k.items_in(SESSION_COLLECTION).first().unwrap()).cloned().unwrap()
+        };
+        mail.id = "mail".into();
+        d.keyring.lock().await.upsert(mail);
+        let path = item_path(SESSION_COLLECTION, "mail");
+        d.conn().object_server().at(path.as_str(), ItemObj { daemon: d.clone(), id: "mail".into() }).await.unwrap();
+        registered.insert(path.clone());
+        drop(registered);
+        waiting.await.unwrap().unwrap();
+        assert!(on_bus::<ItemObj>(&d, &path).await);
+    }
+
     const SERVICE: &str = "org.freedesktop.Secret.Service";
     const COLLECTION: &str = "org.freedesktop.Secret.Collection";
     const ITEM: &str = "org.freedesktop.Secret.Item";
