@@ -1123,9 +1123,11 @@ impl Daemon {
         if !self.keyring.lock().await.is_unlocked() {
             return Err(SecretError::IsLocked("the keyring is locked".into()));
         }
+        let gate = self.write_gate.lock().await;
         let c = self.backend.create_collection(label).await?;
         let id = c.id.clone();
         self.keyring.lock().await.add_collection(c);
+        drop(gate);
         self.publish(Diff { collections_created: vec![id.clone()], ..Default::default() }).await;
         Ok(op(&collection_path(&id)))
     }
@@ -2694,6 +2696,28 @@ mod tests {
         // A later change of the same item starts from the new secret.
         rename(&d, "x", "renamed").await.unwrap();
         assert_eq!(&*stored(&backend, "x").await.unwrap().secret, b"new");
+    }
+
+    #[tokio::test]
+    async fn a_refresh_never_drops_a_collection_created_meanwhile() {
+        let state = tempfile::tempdir().unwrap();
+        let none = Prompter::new("false", Duration::from_secs(1));
+        let (d, backend) = synced_daemon_and_backend(&[], none, state.path()).await;
+        backend.gated_refreshes.store(true, Ordering::Relaxed);
+        let refreshing = tokio::spawn({
+            let d = d.clone();
+            async move { d.refresh().await }
+        });
+        backend.entered.notified().await;
+        let creating = tokio::spawn({
+            let d = d.clone();
+            async move { d.create_collection("Work").await }
+        });
+        settle().await;
+        backend.release.notify_one();
+        refreshing.await.unwrap();
+        creating.await.unwrap().unwrap();
+        assert!(d.keyring.lock().await.collection("work").is_some());
     }
 
     #[tokio::test]
