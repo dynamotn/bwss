@@ -860,7 +860,9 @@ mod tests {
             .p2p()
             .serve_at("/org/freedesktop/DBus", driver)
             .build();
-        let (peer, conn) = tokio::try_join!(peer, zbus::connection::Builder::unix_stream(b).p2p().build()).unwrap();
+        // An object from the start: an object server that starts later misses the calls before it.
+        let conn = zbus::connection::Builder::unix_stream(b).p2p().serve_at("/", Driver { gone: vec![] }).build();
+        let (peer, conn) = tokio::try_join!(peer, conn).unwrap();
         let backend = Arc::new(MemoryBackend::new("pw"));
         let d = Daemon::new(
             Keyring::new(None, None),
@@ -1107,5 +1109,52 @@ mod tests {
         d.conn().object_server().remove::<ItemObj, _>(mail.as_str()).await.unwrap();
         d.delete_item(&parse_path(mail.as_str()).unwrap().1.unwrap()).await.unwrap();
         assert_eq!(next_signal(&mut signals).await, ("ItemDeleted".into(), mail.to_string()));
+    }
+
+    const SERVICE: &str = "org.freedesktop.Secret.Service";
+    const COLLECTION: &str = "org.freedesktop.Secret.Collection";
+    const ITEM: &str = "org.freedesktop.Secret.Item";
+
+    /// The reply to a method call the peer makes.
+    async fn call<B>(peer: &Connection, path: &str, interface: &str, method: &str, body: &B) -> zbus::Message
+    where
+        B: serde::Serialize + zbus::wire::DynamicType,
+    {
+        peer.call_method(None::<&str>, path, Some(interface), method, body).await.unwrap()
+    }
+
+    /// Stores `value` in the session collection, which no access check guards,
+    /// over the bus: (session, item).
+    async fn session_item(d: &Arc<Daemon>, peer: &Connection, value: &[u8]) -> (OwnedObjectPath, OwnedObjectPath) {
+        d.conn().object_server().at(SERVICE_PATH, ServiceObj { daemon: d.clone() }).await.unwrap();
+        d.sync_objects().await.unwrap();
+        let opened = call(peer, SERVICE_PATH, SERVICE, "OpenSession", &("plain", Variant::from(""))).await;
+        let (_, session): (OwnedVariant, OwnedObjectPath) = opened.body().deserialize().unwrap();
+        let attributes = HashMap::from([("k".to_owned(), "v".to_owned())]);
+        let props = HashMap::from([(PROP_ITEM_ATTRIBUTES, Variant::from(attributes))]);
+        let body = (props, wire_secret(&session, value), false);
+        let created = call(peer, &collection_path(SESSION_COLLECTION), COLLECTION, "CreateItem", &body).await;
+        let (item, prompt): (OwnedObjectPath, OwnedObjectPath) = created.body().deserialize().unwrap();
+        assert_eq!(prompt, no_prompt());
+        (session, item)
+    }
+
+    fn wire_secret(session: &OwnedObjectPath, value: &[u8]) -> WireSecret {
+        (session.clone(), vec![], value.to_vec(), "text/plain".into())
+    }
+
+    #[tokio::test]
+    async fn a_secret_crosses_the_bus_as_one_struct() {
+        let (d, peer) = daemon_on_a_socket(&[]).await;
+        let (session, item) = session_item(&d, &peer, b"one").await;
+        call(&peer, item.as_str(), ITEM, "SetSecret", &(wire_secret(&session, b"two"),)).await;
+        let got = call(&peer, item.as_str(), ITEM, "GetSecret", &(&session,)).await;
+        // libsecret refuses any other signature.
+        assert_eq!(got.header().signature().to_string_no_parens(), "(oayays)");
+        assert_eq!(got.body().deserialize::<(WireSecret,)>().unwrap().0, wire_secret(&session, b"two"));
+        let got = call(&peer, SERVICE_PATH, SERVICE, "GetSecrets", &(vec![&item], &session)).await;
+        assert_eq!(got.header().signature().to_string_no_parens(), "a{o(oayays)}");
+        let secrets: HashMap<OwnedObjectPath, WireSecret> = got.body().deserialize().unwrap();
+        assert_eq!(secrets.get(&item), Some(&wire_secret(&session, b"two")));
     }
 }
