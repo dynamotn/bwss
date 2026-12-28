@@ -95,21 +95,28 @@ pub trait Backend: Send + Sync {
     async fn unlock(&self, password: &str) -> Result<Snapshot, BackendError>;
     /// Forgets all key material.
     async fn lock(&self);
-    /// Pulls remote changes and flushes queued writes; `None` when nothing changed.
+    /// Pulls remote changes and flushes queued writes; returns `view_changes`.
     async fn refresh(&self) -> Result<Option<Snapshot>, BackendError>;
+    /// Everything stored, when it is no longer what the last snapshot and the
+    /// items `put_item` returned since say. Reads nothing from the network. A
+    /// backend that only changes as told has nothing to report.
+    async fn view_changes(&self) -> Result<Option<Snapshot>, BackendError> {
+        Ok(None)
+    }
     async fn create_collection(&self, label: &str) -> Result<CollectionData, BackendError>;
     /// Deletes a collection and its items. `items` are the ones the caller
     /// authorized; a backend never deletes any other item.
     async fn delete_collection(&self, id: &str, items: &[String]) -> Result<(), BackendError>;
-    /// Stores a new or changed item.
-    async fn put_item(&self, item: &ItemData) -> Result<(), BackendError>;
+    /// Stores a new or changed item, and returns it as the backend shows it
+    /// now: merged with what was changed elsewhere (§5.6), not always as given.
+    async fn put_item(&self, item: &ItemData) -> Result<ItemData, BackendError>;
     /// `put_item` again, with the user's answer to the question it asked
     /// ([`BackendError::Ask`], ADR 0016). A backend that never asks stores it.
     async fn put_item_answered(
         &self,
         item: &ItemData,
         _answer: (HistoryQuestion, HistoryAnswer),
-    ) -> Result<(), BackendError> {
+    ) -> Result<ItemData, BackendError> {
         self.put_item(item).await
     }
     /// The history question the queued change of item `id` waits on

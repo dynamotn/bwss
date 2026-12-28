@@ -2344,7 +2344,12 @@ async fn commands_round_trip() {
     assert!(matches!(b.answer_queued("n1", answer.0, None).await, Err(BackendError::Rejected(_))));
     let work = b.create_collection("Work").await.unwrap();
     assert_eq!(work.id, "work");
-    // The writes are already shown: nothing new on the server.
+    // The new collection and the cipher of the new item are reported once.
+    assert!(b.refresh().await.unwrap().is_some());
+    assert!(b.refresh().await.unwrap().is_none());
+    // A changed item comes back from the write itself: nothing is left to report.
+    let renamed = ItemData { label: "Renamed".into(), ..new_item("n1", "login") };
+    assert_eq!(b.put_item(&renamed).await.unwrap().label, "Renamed");
     assert!(b.refresh().await.unwrap().is_none());
     assert!(matches!(b.acl_trust().await, Ok(super::AclTrust::PerDevice(_))));
     assert!(b.describe().await.contains("0 queued change(s)"));
@@ -2490,6 +2495,170 @@ async fn a_worker_that_locks_after_a_panic_locks_the_daemon() {
     let (_fake, d, b, _dir) = daemon_on_the_worker().await;
     assert!(b.panic_for_test(false).await.is_err());
     daemon_locks(&d).await;
+}
+
+const GIT: &str = "/usr/bin/git";
+
+/// A daemon and a second device on one account. The daemon created `id` for
+/// git, with the secret "old".
+struct TwoDevices {
+    user: SymmetricKey,
+    fake: Fake,
+    d: Arc<crate::daemon::Daemon>,
+    here: Arc<BitwardenBackend>,
+    other: BitwardenBackend,
+    id: String,
+    _dirs: [tempfile::TempDir; 2],
+}
+
+impl TwoDevices {
+    async fn new() -> Self {
+        let user = SymmetricKey::generate(&OsRandom).unwrap();
+        let (fake, config, creds, paths, dir) = server(vec![], &user);
+        let other_dir = tempfile::tempdir().unwrap();
+        let other_creds = Credentials {
+            identity_origin: creds.identity_origin.clone(),
+            client_id: creds.client_id.clone(),
+            client_secret: creds.client_secret.clone(),
+        };
+        let other = BitwardenBackend::new(&config, other_creds, &paths_in(other_dir.path())).unwrap();
+        let here = Arc::new(BitwardenBackend::new(&config, creds, &paths).unwrap());
+        // It cannot ask anything: whoever needs an answer is refused.
+        let prompter = crate::prompter::Prompter::new("false", std::time::Duration::from_secs(1));
+        let keyring = crate::keyring::Keyring::new(None, None);
+        let d = crate::daemon::Daemon::new(keyring, here.clone(), prompter, Config::default());
+        d.unlock_with_password(PASSWORD).await.unwrap();
+        let new = crate::daemon::NewItem {
+            label: "Token".into(),
+            attributes: Attributes::from([("k".to_owned(), "v".to_owned())]),
+            secret: Zeroizing::new(b"old".to_vec()),
+            content_type: "text/plain".into(),
+            replace: false,
+        };
+        let path = d.create_item("login", new, GIT).await.unwrap();
+        let id = crate::daemon::parse_path(path.as_str()).unwrap().1.unwrap();
+        TwoDevices { user, fake, d, here, other, id, _dirs: [dir, other_dir] }
+    }
+
+    /// The item as the daemon serves it: secret and ACL.
+    async fn served(&self) -> (String, Vec<String>) {
+        shown(self.d.keyring.lock().await.item(&self.id).unwrap())
+    }
+
+    /// The item as the other device reads it from the server now.
+    async fn on_the_server(&self) -> ItemData {
+        let items = self.other.unlock(PASSWORD).await.unwrap().items;
+        items.into_iter().find(|i| i.id == self.id).unwrap()
+    }
+
+    /// The other device changes the secret.
+    async fn set_secret_elsewhere(&self, secret: &[u8]) {
+        let item = ItemData { secret: Zeroizing::new(secret.to_vec()), ..self.on_the_server().await };
+        self.other.put_item(&item).await.unwrap();
+    }
+
+    /// Changes the fields of the item on the server, as another device would.
+    fn edit_fields(&self, edit: impl FnOnce(&mut Vec<Value>)) {
+        self.fake.with(|s| {
+            s.rev += 1;
+            let rev = s.revision();
+            let c = s.sync["ciphers"].as_array_mut().unwrap().last_mut().unwrap();
+            edit(c["fields"].as_array_mut().unwrap());
+            c["revisionDate"] = json!(rev);
+        });
+    }
+
+    async fn rename(&self, label: &'static str) -> Result<(), crate::daemon::SecretError> {
+        self.d.update_item(&self.id, |i| i.label = label.into()).await
+    }
+}
+
+fn shown(item: &ItemData) -> (String, Vec<String>) {
+    (String::from_utf8(item.secret.to_vec()).unwrap(), item.acl.clone())
+}
+
+#[tokio::test]
+async fn a_secret_merged_into_a_label_write_is_served_and_never_put_back() {
+    let t = TwoDevices::new().await;
+    t.set_secret_elsewhere(b"new").await;
+    t.rename("one").await.unwrap();
+    assert_eq!(t.served().await.0, "new", "served at once, not after the next pull");
+    t.rename("two").await.unwrap();
+    let item = t.on_the_server().await;
+    assert_eq!((shown(&item).0.as_str(), item.label.as_str()), ("new", "two"));
+}
+
+#[tokio::test]
+async fn a_line_revoked_elsewhere_goes_with_the_next_write_and_so_does_its_confirmation() {
+    let t = TwoDevices::new().await;
+    t.d.authorize(GIT, &t.id, "read").await.unwrap();
+    let mut line = None;
+    t.edit_fields(|fields| {
+        let is_acl = |f: &Value| t.user.decrypt_str(f["name"].as_str().unwrap()).unwrap().as_str() == "bwss:acl";
+        line = Some(fields.remove(fields.iter().position(is_acl).unwrap()));
+    });
+    t.rename("one").await.unwrap();
+    assert!(t.served().await.1.is_empty(), "the daemon no longer lists it");
+    t.rename("two").await.unwrap();
+    assert!(t.on_the_server().await.acl.is_empty(), "and never grants it again");
+    // Added back elsewhere before this device pulled: a new line, asked about again.
+    t.edit_fields(|fields| fields.extend(line));
+    t.d.refresh().await;
+    assert_eq!(t.served().await.1, [GIT]);
+    assert!(t.d.authorize(GIT, &t.id, "read").await.is_err(), "its old confirmation is gone");
+}
+
+#[tokio::test]
+async fn a_refused_write_shows_what_it_reread() {
+    let t = TwoDevices::new().await;
+    t.set_secret_elsewhere(b"new").await;
+    t.fake.fault("PUT", "/api/ciphers/", 403, 1);
+    assert!(t.rename("one").await.is_err());
+    assert_eq!(t.served().await.0, "new", "before any pull, so no change can start from the old copy");
+    t.rename("two").await.unwrap();
+    assert_eq!(shown(&t.on_the_server().await).0, "new");
+}
+
+#[tokio::test]
+async fn a_queued_secret_the_server_refuses_is_not_served_even_when_the_pull_fails() {
+    let t = TwoDevices::new().await;
+    t.fake.with(|s| s.fail_puts = true);
+    t.d.update_item(&t.id, |i| i.secret = Zeroizing::new(b"queued".to_vec())).await.unwrap();
+    assert_eq!(t.served().await.0, "queued");
+    t.fake.with(|s| {
+        s.fail_puts = false;
+        s.rev += 1;
+    });
+    t.fake.fault("PUT", "/api/ciphers/", 403, 1);
+    t.fake.fault("GET", "/api/sync", 503, 10);
+    assert!(t.here.describe().await.contains("1 queued change(s)"));
+    t.d.refresh().await;
+    assert!(t.here.describe().await.contains("0 queued change(s)"));
+    assert_eq!(t.served().await.0, "old");
+}
+
+#[tokio::test]
+async fn a_cancelled_secret_is_neither_served_nor_sent_again() {
+    let user = SymmetricKey::generate(&OsRandom).unwrap();
+    let (fake, config, creds, paths, _dir) = server(vec![hand_marked(&user, "c1", "gh")], &user);
+    let b = Arc::new(BitwardenBackend::new(&config, creds, &paths).unwrap());
+    let prompter = crate::prompter::Prompter::new("false", std::time::Duration::from_secs(1));
+    let keyring = crate::keyring::Keyring::new(None, None);
+    let d = crate::daemon::Daemon::new(keyring, b.clone(), prompter, Config::default());
+    d.unlock_with_password(PASSWORD).await.unwrap();
+    d.lock().await;
+    // Unlocked from the offline copy, a write is queued before it can ask.
+    fake.with(|s| s.down = true);
+    d.unlock_with_password(PASSWORD).await.unwrap();
+    d.update_item("gh", |i| i.secret = Zeroizing::new(b"queued".to_vec())).await.unwrap();
+    fake.with(|s| s.down = false);
+    d.refresh().await;
+    assert_eq!(b.queued_question("gh").await.unwrap(), Some(HistoryQuestion::FirstWriteBack));
+    d.answer_queued("gh", "cancel").await.unwrap();
+    assert_eq!(&*d.keyring.lock().await.item("gh").unwrap().secret, b"pw");
+    // Sent with the secret, this would ask the question again, and be refused.
+    d.update_item("gh", |i| i.label = "Renamed".into()).await.unwrap();
+    assert_eq!(user.decrypt_str(fake.cipher("c1")["login"]["password"].as_str().unwrap()).unwrap().as_str(), "pw");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

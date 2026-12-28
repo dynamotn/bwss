@@ -353,6 +353,14 @@ changing are never clobbered. Then:
   notes where bwss meant to put an oversize secret. bwss never re-marks an
   item the user unmarked.
 
+The daemon keeps the item as the backend shows it after the write, merged
+values and revoked ACL lines included, never the copy it sent: that copy
+would put the old secret or the revoked line back with the next change. A line
+that went in a merge also loses its confirmation on this device (§6). After a
+write that failed, a cancelled queued change (`bwss answer <id> cancel`) or a
+failed pull, the daemon takes over whatever the backend shows differently by
+then, without waiting for the next pull.
+
 Inside the daemon, changes take turns: creating, changing and deleting items,
 creating and deleting collections, saving an "Always allow" and loading a pull each hold one lock from reading
 the keyring to updating it, so none starts from a copy another one replaces.
@@ -452,9 +460,10 @@ needs permission for that one. Reading secrets and locking do not wait for it.
     request and records nothing.
   - When a line is gone from the item, so is whatever was recorded about
     it: every keyring rebuild (unlock, a refresh that brings changes)
-    keeps only the tags of the (`bwss:id`, line) pairs the items hold, and
-    a call by a caller whose line is absent drops its tag too. A line
-    revoked elsewhere and added back later is asked about again.
+    keeps only the tags of the (`bwss:id`, line) pairs the items hold, a
+    write that finds a line revoked on the server drops its tag, and a call
+    by a caller whose line is absent drops its tag too. A line revoked
+    elsewhere and added back later is asked about again.
   - A file that is not `format: 2` is set aside. One that cannot be read
     or opened with `K` (another account, damage) reads as empty and is
     never overwritten; decisions then stay in memory until the daemon

@@ -18,7 +18,9 @@ use crate::backend::{AclTrust, Backend, BackendError, question_text};
 use crate::config::{AclMode, Config};
 use crate::dbus::{CollectionObj, ItemObj, ServiceObj};
 use crate::keyring::{Diff, Keyring};
-use crate::model::{Attributes, ItemData, LOGIN_COLLECTION, SESSION_COLLECTION, escape_segment, now, unescape_segment};
+use crate::model::{
+    Attributes, ItemData, LOGIN_COLLECTION, SESSION_COLLECTION, Snapshot, escape_segment, now, unescape_segment,
+};
 use crate::prompter::{Confirm, Prompter};
 use crate::session::Session;
 use crate::sync::lock;
@@ -712,21 +714,55 @@ impl Daemon {
         if !self.keyring.lock().await.is_unlocked() {
             return;
         }
-        match self.backend.refresh().await {
-            Ok(Some(snap)) => {
-                let mut keyring = self.keyring.lock().await;
-                // Read before a lock that came in meanwhile: loading it would unlock again.
-                if self.locks.load(Ordering::SeqCst) != locks {
-                    return;
-                }
-                let diff = keyring.load(snap);
-                drop(keyring);
-                self.prune_confirmations().await;
-                drop(gate);
-                self.publish(diff).await;
+        let snap = match self.backend.refresh().await {
+            Ok(snap) => snap,
+            Err(e) => {
+                tracing::debug!("refresh failed: {e}");
+                // It may have sent or dropped queued changes before that.
+                self.backend.view_changes().await.unwrap_or_default()
             }
-            Ok(None) => {}
-            Err(e) => tracing::debug!("refresh failed: {e}"),
+        };
+        self.show(gate, locks, snap).await;
+    }
+
+    /// Takes over what the backend shows, when it changed by more than the
+    /// daemon knows of, before any other change starts from the old copy.
+    async fn resync(self: &Arc<Self>, gate: MutexGuard<'_, ()>) {
+        let locks = self.locks.load(Ordering::SeqCst);
+        let snap = self.backend.view_changes().await.unwrap_or_default();
+        self.show(gate, locks, snap).await;
+    }
+
+    /// Replaces the keyring with `snap`, read under the write gate `gate`
+    /// when `locks` was the count of locks.
+    async fn show(self: &Arc<Self>, gate: MutexGuard<'_, ()>, locks: u64, snap: Option<Snapshot>) {
+        let Some(snap) = snap else { return };
+        let mut keyring = self.keyring.lock().await;
+        // Read before a lock that came in meanwhile: loading it would unlock again.
+        if self.locks.load(Ordering::SeqCst) != locks || !keyring.is_unlocked() {
+            return;
+        }
+        let diff = keyring.load(snap);
+        drop(keyring);
+        self.prune_confirmations().await;
+        drop(gate);
+        self.publish(diff).await;
+    }
+
+    /// Passes on the result of a backend write. One that failed can have
+    /// changed what the backend shows all the same (it reread the item, or
+    /// deleted some of several): that is taken over first.
+    async fn written<'g, T>(
+        self: &Arc<Self>,
+        gate: MutexGuard<'g, ()>,
+        result: Result<T, BackendError>,
+    ) -> Result<(MutexGuard<'g, ()>, T), BackendError> {
+        match result {
+            Ok(value) => Ok((gate, value)),
+            Err(e) => {
+                self.resync(gate).await;
+                Err(e)
+            }
         }
     }
 
@@ -776,24 +812,32 @@ impl Daemon {
     }
 
     /// Stores `item` in the backend (a session item stays in memory) and gives
-    /// the write gate back. When the write raises a history question
+    /// the write gate back with the item to keep, which is the backend's: the
+    /// next change of an item kept as sent would undo what was merged in. When the write raises a history question
     /// (ADR 0016), the gate is released, the user's answer is added to
     /// `answers`, and `None` tells the caller to start over from the keyring as
     /// it is then; the last answer goes along with that write.
     async fn store<'g>(
-        &self,
+        self: &Arc<Self>,
         gate: MutexGuard<'g, ()>,
         item: &ItemData,
         answers: &mut Vec<(HistoryQuestion, HistoryAnswer)>,
-    ) -> Result<Option<MutexGuard<'g, ()>>, BackendError> {
+    ) -> Result<Option<(MutexGuard<'g, ()>, ItemData)>, BackendError> {
         if item.collection == SESSION_COLLECTION {
-            return Ok(Some(gate));
+            return Ok(Some((gate, item.clone())));
         }
         let stored = match answers.last() {
             None => self.backend.put_item(item).await,
             Some(answer) => self.backend.put_item_answered(item, *answer).await,
         };
-        let Err(BackendError::Ask(q)) = stored else { return stored.map(|()| Some(gate)) };
+        let Err(BackendError::Ask(q)) = stored else {
+            let (gate, shown) = self.written(gate, stored).await?;
+            // Revoked elsewhere: what this device decided about the line goes with it (§6).
+            for line in item.acl.iter().filter(|line| !shown.acl.contains(line)) {
+                self.remember(&item.id, line, Mark::None).await;
+            }
+            return Ok(Some((gate, shown)));
+        };
         drop(gate);
         // A write meets a second question only when its copy changed meanwhile.
         if answers.len() == 2 {
@@ -808,7 +852,7 @@ impl Daemon {
     /// only once the user gives the same answer in this daemon's pinentry, to
     /// the same question a live write asks. `cancel` writes nothing, so it
     /// needs no confirmation.
-    pub async fn answer_queued(&self, id: &str, answer: &str) -> SResult<String> {
+    pub async fn answer_queued(self: &Arc<Self>, id: &str, answer: &str) -> SResult<String> {
         let wanted = match answer {
             "login" => Some(HistoryAnswer::WriteToLogin),
             "separate" => Some(HistoryAnswer::KeepSeparate),
@@ -826,7 +870,11 @@ impl Daemon {
                 Err(e) => return Err(stays(&format!("the pinentry could not ask ({e})"))),
             }
         }
-        self.backend.answer_queued(id, question, wanted).await?;
+        let gate = self.write_gate.lock().await;
+        let answered = self.backend.answer_queued(id, question, wanted).await;
+        let (gate, ()) = self.written(gate, answered).await?;
+        // A cancelled secret is no longer served, nor sent with the next change.
+        self.resync(gate).await;
         Ok(format!("answered {} for {id}: {answer}", question.code()))
     }
 
@@ -928,7 +976,7 @@ impl Daemon {
 
     /// "Always allow": adds `caller` to the item's ACL, which syncs, and
     /// records that this device granted it.
-    async fn grant(&self, caller: &str, item_id: &str) {
+    async fn grant(self: &Arc<Self>, caller: &str, item_id: &str) {
         let mut answers = Vec::new();
         loop {
             let gate = self.write_gate.lock().await;
@@ -943,7 +991,10 @@ impl Daemon {
             };
             self.remember(item_id, caller, Mark::Confirmed).await;
             match self.store(gate, &updated, &mut answers).await {
-                Ok(Some(_)) => return,
+                Ok(Some((_gate, item))) => {
+                    self.keyring.lock().await.upsert(item);
+                    return;
+                }
                 Ok(None) => {}
                 Err(e) => return tracing::warn!("could not save the access rule: {e}"),
             }
@@ -1061,7 +1112,7 @@ impl Daemon {
                 }
                 None => self.fresh_item(collection, &new, caller),
             };
-            let Some(_gate) = self.store(gate, &item, &mut answers).await? else { continue };
+            let Some((_gate, item)) = self.store(gate, &item, &mut answers).await? else { continue };
             if is_new && collection != SESSION_COLLECTION && item.acl.iter().any(|a| a == caller) {
                 self.remember(&item.id, caller, Mark::Confirmed).await;
             }
@@ -1089,7 +1140,7 @@ impl Daemon {
             let mut item = self.unlocked_item(id).await?;
             f(&mut item);
             item.modified = now();
-            let Some(_gate) = self.store(gate, &item, &mut answers).await? else { continue };
+            let Some((_gate, item)) = self.store(gate, &item, &mut answers).await? else { continue };
             let r = (item.collection.clone(), item.id.clone());
             if !self.keyring.lock().await.upsert(item) {
                 return Err(locked_during_write());
@@ -1108,10 +1159,11 @@ impl Daemon {
     }
 
     pub async fn delete_item(self: &Arc<Self>, id: &str) -> SResult<()> {
-        let gate = self.write_gate.lock().await;
+        let mut gate = self.write_gate.lock().await;
         let item = self.unlocked_item(id).await?;
         if item.collection != SESSION_COLLECTION {
-            self.backend.delete_item(&item).await?;
+            let deleted = self.backend.delete_item(&item).await;
+            (gate, ()) = self.written(gate, deleted).await?;
         }
         self.keyring.lock().await.remove(id);
         drop(gate);
@@ -1124,7 +1176,8 @@ impl Daemon {
             return Err(SecretError::IsLocked("the keyring is locked".into()));
         }
         let gate = self.write_gate.lock().await;
-        let c = self.backend.create_collection(label).await?;
+        let created = self.backend.create_collection(label).await;
+        let (gate, c) = self.written(gate, created).await?;
         let id = c.id.clone();
         self.keyring.lock().await.add_collection(c);
         drop(gate);
@@ -1142,7 +1195,8 @@ impl Daemon {
             return Err(SecretError::IsLocked("the keyring is locked".into()));
         }
         let gate = self.write_gate.lock().await;
-        self.backend.delete_collection(id, authorized).await?;
+        let deleted = self.backend.delete_collection(id, authorized).await;
+        let (gate, ()) = self.written(gate, deleted).await?;
         let gone = self.keyring.lock().await.remove_collection(id);
         drop(gate);
         self.publish(Diff {
@@ -1297,7 +1351,7 @@ mod tests {
     }
 
     use crate::backend::memory::MemoryBackend;
-    use crate::model::{CollectionData, Snapshot};
+    use crate::model::CollectionData;
     use std::sync::atomic::AtomicBool;
     use tokio::sync::Notify;
 
@@ -1403,25 +1457,25 @@ mod tests {
         async fn delete_collection(&self, id: &str, items: &[String]) -> Result<(), BackendError> {
             self.inner.delete_collection(id, items).await
         }
-        async fn put_item(&self, item: &ItemData) -> Result<(), BackendError> {
+        async fn put_item(&self, item: &ItemData) -> Result<ItemData, BackendError> {
             if self.failing_puts.load(Ordering::Relaxed) {
                 return Err(unreachable());
             }
             if let Some(q) = *self.asks.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
                 return Err(BackendError::Ask(q));
             }
-            self.inner.put_item(item).await?;
+            let shown = self.inner.put_item(item).await?;
             if self.gated {
                 self.entered.notify_one();
                 self.release.notified().await;
             }
-            Ok(())
+            Ok(shown)
         }
         async fn put_item_answered(
             &self,
             item: &ItemData,
             answer: (HistoryQuestion, HistoryAnswer),
-        ) -> Result<(), BackendError> {
+        ) -> Result<ItemData, BackendError> {
             self.answered.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(answer);
             if self.asks_again.load(Ordering::Relaxed) {
                 return Err(BackendError::Ask(answer.0));

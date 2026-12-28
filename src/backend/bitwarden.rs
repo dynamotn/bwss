@@ -919,6 +919,9 @@ pub(super) struct Unlocked {
     revision: Option<String>,
     /// The keyring: `sync` with the queue applied.
     pub(super) built: Built,
+    /// What the daemon was last given: `built.snapshot` at the last unlock or
+    /// pull, with the items `put_item` returned since.
+    served: Snapshot,
     /// Whether `built` was made with derived attributes on (ADR 0015).
     derive: bool,
     /// The core's scan cache: the unmarked ciphers of the last build.
@@ -937,6 +940,17 @@ pub(super) struct Unlocked {
     pub(super) questions: Vec<(String, HistoryQuestion)>,
     /// Queued changes whose own cipher this bwss can never read.
     pub(super) stuck: Vec<(String, Uninspectable)>,
+}
+
+impl Unlocked {
+    /// The snapshot, when the daemon does not hold it yet; it does from here on.
+    fn unserved(&mut self) -> Option<Snapshot> {
+        if self.built.snapshot == self.served {
+            return None;
+        }
+        self.served.clone_from(&self.built.snapshot);
+        Some(self.served.clone())
+    }
 }
 
 pub(crate) struct Bitwarden {
@@ -1547,6 +1561,7 @@ impl Bitwarden {
             sync,
             revision,
             built,
+            served: Snapshot::default(),
             derive,
             cache,
             keyring_folder: folder,
@@ -1576,8 +1591,10 @@ impl Bitwarden {
         if !from_cache && let Err(e) = self.flush_queue().await {
             tracing::info!("queued changes stay queued: {e}");
         }
-        let guard = self.state.lock().await;
-        Ok(guard.as_ref().ok_or(BackendError::Locked)?.built.snapshot.clone())
+        let mut guard = self.state.lock().await;
+        let state = guard.as_mut().ok_or(BackendError::Locked)?;
+        state.served.clone_from(&state.built.snapshot);
+        Ok(state.served.clone())
     }
 
     pub(crate) async fn lock(&self) {
@@ -1598,10 +1615,9 @@ impl Bitwarden {
     }
 
     pub(crate) async fn refresh(&self) -> Result<Option<Snapshot>, BackendError> {
-        let before = {
-            let guard = self.state.lock().await;
-            guard.as_ref().ok_or(BackendError::Locked)?.built.snapshot.clone()
-        };
+        if self.state.lock().await.is_none() {
+            return Err(BackendError::Locked);
+        }
         // `bwss derive on|off` shows at once, not at the next change on the server.
         {
             let queue = self.queue.lock().await;
@@ -1629,10 +1645,10 @@ impl Bitwarden {
                 Some(client) => client.revision_date().await.ok(),
                 None => None,
             };
-            let guard = self.state.lock().await;
-            let state = guard.as_ref().ok_or(BackendError::Locked)?;
+            let mut guard = self.state.lock().await;
+            let state = guard.as_mut().ok_or(BackendError::Locked)?;
             if revision.is_some() && revision == state.revision {
-                return Ok((state.built.snapshot != before).then(|| state.built.snapshot.clone()));
+                return Ok(state.unserved());
             }
         }
         {
@@ -1651,9 +1667,13 @@ impl Bitwarden {
         if let Err(e) = self.flush_queue().await {
             tracing::info!("queued changes stay queued: {e}");
         }
-        let guard = self.state.lock().await;
-        let state = guard.as_ref().ok_or(BackendError::Locked)?;
-        Ok((state.built.snapshot != before).then(|| state.built.snapshot.clone()))
+        self.view_changes().await
+    }
+
+    /// The keyring, when it changed in a way the daemon has not been told: a
+    /// refused write reread the item, a queued one was dropped or cancelled.
+    pub(crate) async fn view_changes(&self) -> Result<Option<Snapshot>, BackendError> {
+        Ok(self.state.lock().await.as_mut().ok_or(BackendError::Locked)?.unserved())
     }
 
     pub(crate) async fn create_collection(&self, label: &str) -> Result<CollectionData, BackendError> {
@@ -1671,7 +1691,7 @@ impl Bitwarden {
     }
 
     #[cfg(test)]
-    pub(crate) async fn put_item(&self, item: &ItemData) -> Result<(), BackendError> {
+    pub(crate) async fn put_item(&self, item: &ItemData) -> Result<ItemData, BackendError> {
         self.put_item_answered(item, None).await
     }
 
@@ -1681,11 +1701,19 @@ impl Bitwarden {
         &self,
         item: &ItemData,
         answer: Option<(HistoryQuestion, HistoryAnswer)>,
-    ) -> Result<(), BackendError> {
+    ) -> Result<ItemData, BackendError> {
         let mut queue = self.queue.lock().await;
         let result = self.put_locked(&mut queue, item, answer).await;
         self.forget_if_locked(&mut queue).await;
-        result
+        result?;
+        let mut guard = self.state.lock().await;
+        let state = guard.as_mut().ok_or(BackendError::Locked)?;
+        let shown = state.built.marked.get(&item.id).map_or_else(|| item.clone(), |m| m.item.clone());
+        // The daemon takes it over, so only other differences are left to report.
+        if let Some(served) = state.served.items.iter_mut().find(|i| i.id == shown.id) {
+            served.clone_from(&shown);
+        }
+        Ok(shown)
     }
 
     /// The history question the queued change of `id` waits on (ADR 0016).
@@ -1819,6 +1847,10 @@ impl Backend for BitwardenBackend {
         self.0.call(Command::Refresh).await?
     }
 
+    async fn view_changes(&self) -> Result<Option<Snapshot>, BackendError> {
+        self.0.call(Command::ViewChanges).await?
+    }
+
     async fn create_collection(&self, label: &str) -> Result<CollectionData, BackendError> {
         self.0.call(|r| Command::CreateCollection(label.to_owned(), r)).await?
     }
@@ -1827,7 +1859,7 @@ impl Backend for BitwardenBackend {
         self.0.call(|r| Command::DeleteCollection(id.to_owned(), items.to_vec(), r)).await?
     }
 
-    async fn put_item(&self, item: &ItemData) -> Result<(), BackendError> {
+    async fn put_item(&self, item: &ItemData) -> Result<ItemData, BackendError> {
         self.0.call(|r| Command::PutItem(item.clone(), None, r)).await?
     }
 
@@ -1835,7 +1867,7 @@ impl Backend for BitwardenBackend {
         &self,
         item: &ItemData,
         answer: (HistoryQuestion, HistoryAnswer),
-    ) -> Result<(), BackendError> {
+    ) -> Result<ItemData, BackendError> {
         self.0.call(|r| Command::PutItem(item.clone(), Some(answer), r)).await?
     }
 

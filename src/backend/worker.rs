@@ -20,9 +20,10 @@ pub(crate) enum Command {
     Unlock(Zeroizing<String>, Reply<Snapshot>),
     Lock(oneshot::Sender<()>),
     Refresh(Reply<Option<Snapshot>>),
+    ViewChanges(Reply<Option<Snapshot>>),
     CreateCollection(String, Reply<CollectionData>),
     DeleteCollection(String, Vec<String>, Reply<()>),
-    PutItem(ItemData, Option<(HistoryQuestion, HistoryAnswer)>, Reply<()>),
+    PutItem(ItemData, Option<(HistoryQuestion, HistoryAnswer)>, Reply<ItemData>),
     QueuedQuestion(String, Reply<Option<HistoryQuestion>>),
     AnswerQueued(String, HistoryQuestion, Option<HistoryAnswer>, Reply<()>),
     DeleteItem(ItemData, Reply<()>),
@@ -154,6 +155,9 @@ async fn serve(vault: Rc<Bitwarden>, command: Command) {
         }
         Command::Refresh(reply) => {
             let _ = reply.send(vault.refresh().await);
+        }
+        Command::ViewChanges(reply) => {
+            let _ = reply.send(vault.view_changes().await);
         }
         Command::CreateCollection(label, reply) => {
             let _ = reply.send(vault.create_collection(&label).await);

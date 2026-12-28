@@ -72,12 +72,12 @@ impl Backend for MemoryBackend {
         Ok(())
     }
 
-    async fn put_item(&self, item: &ItemData) -> Result<(), BackendError> {
+    async fn put_item(&self, item: &ItemData) -> Result<ItemData, BackendError> {
         self.check()?;
         let mut data = lock(&self.data);
         data.items.retain(|i| i.id != item.id);
         data.items.push(item.clone());
-        Ok(())
+        Ok(item.clone())
     }
 
     async fn delete_item(&self, item: &ItemData) -> Result<(), BackendError> {
