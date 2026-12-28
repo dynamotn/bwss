@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use dybw_core::vault::write::{HistoryAnswer, HistoryQuestion};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, MutexGuard, watch};
 use zbus::{Connection, OwnedObjectPath, message::Header, object_server::SignalEmitter};
 use zeroize::Zeroizing;
 
@@ -290,6 +290,11 @@ pub struct Daemon {
     /// Serializes remote password attempts and spaces out the failed ones.
     failure_gate: Mutex<()>,
     confirm_gate: Mutex<()>,
+    /// Held by whoever changes items, from reading the keyring to updating it,
+    /// so no change starts from a copy that another one replaces meanwhile.
+    /// Never held while the user is asked. Taken after `confirm_gate` and
+    /// before `confirmed` and `keyring`; `lock` does not wait for it.
+    write_gate: Mutex<()>,
     /// The processes behind the bus names that called.
     identities: Identities,
     /// Where this device's ACL confirmations are kept (`None`: memory only).
@@ -329,6 +334,7 @@ impl Daemon {
             unlock_gate: Mutex::new(()),
             failure_gate: Mutex::new(()),
             confirm_gate: Mutex::new(()),
+            write_gate: Mutex::new(()),
             identities: Identities::default(),
             acl_state_path: OnceLock::new(),
             confirmed: Mutex::new(None),
@@ -699,6 +705,9 @@ impl Daemon {
     }
 
     pub async fn refresh(self: &Arc<Self>) {
+        // A write stored meanwhile would be missing from the snapshot, and the
+        // next change of that item would then put the old secret back.
+        let gate = self.write_gate.lock().await;
         let locks = self.locks.load(Ordering::SeqCst);
         if !self.keyring.lock().await.is_unlocked() {
             return;
@@ -713,6 +722,7 @@ impl Daemon {
                 let diff = keyring.load(snap);
                 drop(keyring);
                 self.prune_confirmations().await;
+                drop(gate);
                 self.publish(diff).await;
             }
             Ok(None) => {}
@@ -765,20 +775,32 @@ impl Daemon {
         }
     }
 
-    /// Stores `item` in the backend, asking the user any history question
-    /// the write raises (ADR 0016); the answer goes back with the write.
-    async fn store(&self, item: &ItemData) -> Result<(), BackendError> {
-        let mut stored = self.backend.put_item(item).await;
-        // A write meets a second question only when its copy changed meanwhile.
-        for asked in 0..3 {
-            let Err(BackendError::Ask(q)) = stored else { return stored };
-            if asked == 2 {
-                break;
-            }
-            let answer = self.ask_history(&item.label, q).await?;
-            stored = self.backend.put_item_answered(item, (q, answer)).await;
+    /// Stores `item` in the backend (a session item stays in memory) and gives
+    /// the write gate back. When the write raises a history question
+    /// (ADR 0016), the gate is released, the user's answer is added to
+    /// `answers`, and `None` tells the caller to start over from the keyring as
+    /// it is then; the last answer goes along with that write.
+    async fn store<'g>(
+        &self,
+        gate: MutexGuard<'g, ()>,
+        item: &ItemData,
+        answers: &mut Vec<(HistoryQuestion, HistoryAnswer)>,
+    ) -> Result<Option<MutexGuard<'g, ()>>, BackendError> {
+        if item.collection == SESSION_COLLECTION {
+            return Ok(Some(gate));
         }
-        Err(BackendError::Unavailable("the item keeps changing elsewhere; try again".into()))
+        let stored = match answers.last() {
+            None => self.backend.put_item(item).await,
+            Some(answer) => self.backend.put_item_answered(item, *answer).await,
+        };
+        let Err(BackendError::Ask(q)) = stored else { return stored.map(|()| Some(gate)) };
+        drop(gate);
+        // A write meets a second question only when its copy changed meanwhile.
+        if answers.len() == 2 {
+            return Err(BackendError::Unavailable("the item keeps changing elsewhere; try again".into()));
+        }
+        answers.push((q, self.ask_history(&item.label, q).await?));
+        Ok(None)
     }
 
     /// `bwss answer`: puts an answer on the queued change of `id` (ADR 0016).
@@ -907,18 +929,24 @@ impl Daemon {
     /// "Always allow": adds `caller` to the item's ACL, which syncs, and
     /// records that this device granted it.
     async fn grant(&self, caller: &str, item_id: &str) {
-        let updated = {
-            let mut k = self.keyring.lock().await;
-            let Some(mut item) = k.item(item_id).cloned() else { return };
-            if !item.acl.iter().any(|a| a == caller) {
-                item.acl.push(caller.to_owned());
+        let mut answers = Vec::new();
+        loop {
+            let gate = self.write_gate.lock().await;
+            let updated = {
+                let mut k = self.keyring.lock().await;
+                let Some(mut item) = k.item(item_id).cloned() else { return };
+                if !item.acl.iter().any(|a| a == caller) {
+                    item.acl.push(caller.to_owned());
+                }
+                k.upsert(item.clone());
+                item
+            };
+            self.remember(item_id, caller, Mark::Confirmed).await;
+            match self.store(gate, &updated, &mut answers).await {
+                Ok(Some(_)) => return,
+                Ok(None) => {}
+                Err(e) => return tracing::warn!("could not save the access rule: {e}"),
             }
-            k.upsert(item.clone());
-            item
-        };
-        self.remember(item_id, caller, Mark::Confirmed).await;
-        if let Err(e) = self.store(&updated).await {
-            tracing::warn!("could not save the access rule: {e}");
         }
     }
 
@@ -937,6 +965,66 @@ impl Daemon {
         Ok((plain, ct))
     }
 
+    /// The item a `CreateItem` with `replace` updates, if there is one.
+    async fn replaced(&self, collection: &str, new: &NewItem) -> SResult<Option<ItemData>> {
+        let k = self.keyring.lock().await;
+        if k.collection(collection).is_none() {
+            return Err(SecretError::NoSuchObject(format!("no collection {collection}")));
+        }
+        if k.collection_locked(collection) {
+            return Err(SecretError::IsLocked("the collection is locked".into()));
+        }
+        // Same app attributes; derived ones (`bwss:*`) do not count (§5.1), except that a
+        // `bwss:id` names the one item. No attributes at all name nothing: a new item.
+        let wanted = own_attributes(&new.attributes);
+        let id = new.attributes.get("bwss:id");
+        if !new.replace || (id.is_none() && wanted.is_empty()) {
+            return Ok(None);
+        }
+        let mut query = wanted.clone();
+        query.extend(id.map(|v| ("bwss:id".to_owned(), v.clone())));
+        let (unlocked, held) = k.search(&query, Some(collection));
+        // A match that exists but cannot be read (a blob cipher) would
+        // be stored again as a duplicate.
+        if !held.is_empty() {
+            return Err(SecretError::Failed("the item cannot be read now; try again later".into()));
+        }
+        let mut found = unlocked.iter().filter_map(|(_, found)| k.item(found));
+        Ok(found
+            .find(|i| {
+                own_attributes(&i.attributes) == wanted && id.is_none_or(|v| i.attributes.get("bwss:id") == Some(v))
+            })
+            .cloned())
+    }
+
+    /// A new item in `collection` as `new` describes it, created by `caller`.
+    fn fresh_item(&self, collection: &str, new: &NewItem, caller: &str) -> ItemData {
+        let id = crate::model::new_item_id();
+        // The caller's `bwss:*` never reach the keyring: only the item's
+        // own id, as a Bitwarden snapshot shows it (the memory backend shows none).
+        let mut attributes = own_attributes(&new.attributes);
+        if self.config.backend == crate::config::BackendKind::Bitwarden {
+            attributes.insert("bwss:id".to_owned(), id.clone());
+        }
+        let t = now();
+        ItemData {
+            id,
+            collection: collection.to_owned(),
+            label: new.label.clone(),
+            attributes,
+            secret: new.secret.clone(),
+            content_type: new.content_type.clone(),
+            created: t,
+            modified: t,
+            // Only an identified executable or script file gets a line: a
+            // bare interpreter's would cover every script it runs.
+            acl: match crate::acl::kind(caller) {
+                CallerKind::App | CallerKind::Script => vec![caller.to_owned()],
+                CallerKind::Unknown | CallerKind::Interpreter => vec![],
+            },
+        }
+    }
+
     /// Creates (or with `replace`, updates) an item. Returns its path.
     pub async fn create_item(
         self: &Arc<Self>,
@@ -944,135 +1032,89 @@ impl Daemon {
         new: NewItem,
         caller: &str,
     ) -> SResult<OwnedObjectPath> {
-        let NewItem { label, attributes, secret, content_type, replace } = new;
-        let existing = {
-            let k = self.keyring.lock().await;
-            if k.collection(collection).is_none() {
-                return Err(SecretError::NoSuchObject(format!("no collection {collection}")));
-            }
-            if k.collection_locked(collection) {
-                return Err(SecretError::IsLocked("the collection is locked".into()));
-            }
-            // Same app attributes; derived ones (`bwss:*`) do not count (§5.1), except that a
-            // `bwss:id` names the one item. No attributes at all name nothing: a new item.
-            let wanted = own_attributes(&attributes);
-            let id = attributes.get("bwss:id");
-            if replace && (id.is_some() || !wanted.is_empty()) {
-                let mut query = wanted.clone();
-                query.extend(id.map(|v| ("bwss:id".to_owned(), v.clone())));
-                let (unlocked, held) = k.search(&query, Some(collection));
-                // A match that exists but cannot be read (a blob cipher) would
-                // be stored again as a duplicate.
-                if !held.is_empty() {
-                    return Err(SecretError::Failed("the item cannot be read now; try again later".into()));
-                }
-                unlocked.into_iter().map(|(_, id)| id).find(|found| {
-                    k.item(found).is_some_and(|i| {
-                        own_attributes(&i.attributes) == wanted
-                            && id.is_none_or(|v| i.attributes.get("bwss:id") == Some(v))
-                    })
-                })
-            } else {
-                None
-            }
-        };
-        let t = now();
-        let item = match existing {
-            Some(id) => {
-                self.authorize(caller, &id, "replace").await?;
-                let mut item = self
-                    .keyring
-                    .lock()
-                    .await
-                    .item(&id)
-                    .cloned()
-                    .ok_or_else(|| SecretError::IsLocked("locked".into()))?;
-                item.label = label;
-                item.secret = secret;
-                item.content_type = content_type;
-                item.modified = t;
-                item
-            }
-            None => {
-                let id = crate::model::new_item_id();
-                // The caller's `bwss:*` never reach the keyring: only the item's
-                // own id, as a Bitwarden snapshot shows it (the memory backend shows none).
-                let mut attributes = own_attributes(&attributes);
-                if self.config.backend == crate::config::BackendKind::Bitwarden {
-                    attributes.insert("bwss:id".to_owned(), id.clone());
-                }
-                ItemData {
-                    id,
-                    collection: collection.to_owned(),
-                    label,
-                    attributes,
-                    secret,
-                    content_type,
-                    created: t,
-                    modified: t,
-                    // Only an identified executable or script file gets a line: a
-                    // bare interpreter's would cover every script it runs.
-                    acl: match crate::acl::kind(caller) {
-                        CallerKind::App | CallerKind::Script => vec![caller.to_owned()],
-                        CallerKind::Unknown | CallerKind::Interpreter => vec![],
-                    },
+        // The item the caller may replace, and the answers about its history.
+        let mut allowed: Option<String> = None;
+        let mut answers = Vec::new();
+        let (id, is_new) = loop {
+            let gate = self.write_gate.lock().await;
+            let existing = self.replaced(collection, &new).await?;
+            let found = existing.as_ref().map(|i| i.id.clone());
+            if found != allowed {
+                // Both were given for one item: another one needs its own, asked
+                // with the gate released, and is then looked up again.
+                answers.clear();
+                allowed = found;
+                if let Some(id) = &allowed {
+                    drop(gate);
+                    self.authorize(caller, id, "replace").await?;
+                    continue;
                 }
             }
-        };
-        let is_new = self.keyring.lock().await.item(&item.id).is_none();
-        if collection != SESSION_COLLECTION {
-            self.store(&item).await?;
-            if is_new && item.acl.iter().any(|a| a == caller) {
+            let is_new = existing.is_none();
+            let item = match existing {
+                Some(mut item) => {
+                    item.label.clone_from(&new.label);
+                    item.secret.clone_from(&new.secret);
+                    item.content_type.clone_from(&new.content_type);
+                    item.modified = now();
+                    item
+                }
+                None => self.fresh_item(collection, &new, caller),
+            };
+            let Some(_gate) = self.store(gate, &item, &mut answers).await? else { continue };
+            if is_new && collection != SESSION_COLLECTION && item.acl.iter().any(|a| a == caller) {
                 self.remember(&item.id, caller, Mark::Confirmed).await;
             }
-        }
-        let path = op(&item_path(collection, &item.id));
-        let r = (collection.to_owned(), item.id.clone());
-        if !self.keyring.lock().await.upsert(item) {
-            return Err(locked_during_write());
-        }
-        let diff = if is_new {
-            Diff { created: vec![r], ..Default::default() }
-        } else {
-            Diff { changed: vec![r], ..Default::default() }
+            let id = item.id.clone();
+            if !self.keyring.lock().await.upsert(item) {
+                return Err(locked_during_write());
+            }
+            break (id, is_new);
         };
+        let path = op(&item_path(collection, &id));
+        let r = vec![(collection.to_owned(), id)];
+        let diff =
+            if is_new { Diff { created: r, ..Default::default() } } else { Diff { changed: r, ..Default::default() } };
         self.publish(diff).await;
         self.touch();
         Ok(path)
     }
 
-    pub async fn update_item(self: &Arc<Self>, id: &str, f: impl FnOnce(&mut ItemData)) -> SResult<()> {
-        let item = {
-            let k = self.keyring.lock().await;
-            let mut item = k.item(id).cloned().ok_or_else(|| SecretError::IsLocked("the item is locked".into()))?;
+    /// Changes an item with `f`, which runs again on the item as it is then
+    /// when the user had to be asked about the write.
+    pub async fn update_item(self: &Arc<Self>, id: &str, f: impl Fn(&mut ItemData)) -> SResult<()> {
+        let mut answers = Vec::new();
+        let changed = loop {
+            let gate = self.write_gate.lock().await;
+            let mut item = self.unlocked_item(id).await?;
             f(&mut item);
             item.modified = now();
-            item
+            let Some(_gate) = self.store(gate, &item, &mut answers).await? else { continue };
+            let r = (item.collection.clone(), item.id.clone());
+            if !self.keyring.lock().await.upsert(item) {
+                return Err(locked_during_write());
+            }
+            break r;
         };
-        if item.collection != SESSION_COLLECTION {
-            self.store(&item).await?;
-        }
-        let r = (item.collection.clone(), item.id.clone());
-        if !self.keyring.lock().await.upsert(item) {
-            return Err(locked_during_write());
-        }
-        self.publish(Diff { changed: vec![r], ..Default::default() }).await;
+        self.publish(Diff { changed: vec![changed], ..Default::default() }).await;
         self.touch();
         Ok(())
     }
 
+    /// A copy of the item, if it is known and unlocked.
+    async fn unlocked_item(&self, id: &str) -> SResult<ItemData> {
+        let k = self.keyring.lock().await;
+        k.item(id).cloned().ok_or_else(|| SecretError::IsLocked("the item is locked".into()))
+    }
+
     pub async fn delete_item(self: &Arc<Self>, id: &str) -> SResult<()> {
-        let item = self
-            .keyring
-            .lock()
-            .await
-            .item(id)
-            .cloned()
-            .ok_or_else(|| SecretError::IsLocked("the item is locked".into()))?;
+        let gate = self.write_gate.lock().await;
+        let item = self.unlocked_item(id).await?;
         if item.collection != SESSION_COLLECTION {
             self.backend.delete_item(&item).await?;
         }
         self.keyring.lock().await.remove(id);
+        drop(gate);
         self.publish(Diff { deleted: vec![(item.collection.clone(), item.id.clone())], ..Default::default() }).await;
         Ok(())
     }
@@ -1097,8 +1139,10 @@ impl Daemon {
         if !self.keyring.lock().await.is_unlocked() {
             return Err(SecretError::IsLocked("the keyring is locked".into()));
         }
+        let gate = self.write_gate.lock().await;
         self.backend.delete_collection(id, authorized).await?;
         let gone = self.keyring.lock().await.remove_collection(id);
+        drop(gate);
         self.publish(Diff {
             deleted: gone.into_iter().map(|i| (id.to_owned(), i)).collect(),
             collections_deleted: vec![id.to_owned()],
@@ -2231,7 +2275,7 @@ mod tests {
     /// Renames an item through `update_item`, always with the same closure.
     async fn rename(d: &Arc<Daemon>, id: &str, label: &str) -> SResult<()> {
         let label = label.to_owned();
-        d.update_item(id, move |i| i.label = label).await
+        d.update_item(id, move |i| i.label.clone_from(&label)).await
     }
 
     /// An unlocked daemon over `backend` (memory, no ACL lines from elsewhere).
@@ -2469,8 +2513,218 @@ mod tests {
         pin.entered().await;
         d.lock().await;
         pin.release().await;
-        assert_eq!(err(replace.await.unwrap()), r#"IsLocked("locked")"#);
+        assert_eq!(err(replace.await.unwrap()), r#"IsLocked("the collection is locked")"#);
         assert_eq!(&*stored(&backend, "x").await.unwrap().secret, b"s", "the stored item is unchanged");
+    }
+
+    /// Fails instead of hanging when `op` waits for a gate that is held; well
+    /// before a scripted prompt times out and lets go of it.
+    async fn in_time<T>(op: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(3), op).await.unwrap()
+    }
+
+    /// Lets every other task run until it waits: they all share this thread.
+    async fn settle() {
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn set_secret(d: Arc<Daemon>, id: &'static str, secret: &'static [u8]) -> SResult<()> {
+        let secret = Zeroizing::new(secret.to_vec());
+        d.update_item(id, move |i| i.secret.clone_from(&secret)).await
+    }
+
+    #[tokio::test]
+    async fn always_allow_keeps_a_secret_stored_meanwhile() {
+        let (d, backend) = gated_daemon(Some(stored_item("x"))).await;
+        let setting = tokio::spawn(set_secret(d.clone(), "x", b"new"));
+        backend.entered.notified().await;
+        let granting = tokio::spawn({
+            let d = d.clone();
+            async move { d.grant(GIT, "x").await }
+        });
+        settle().await;
+        backend.release.notify_one();
+        setting.await.unwrap().unwrap();
+        backend.entered.notified().await;
+        backend.release.notify_one();
+        granting.await.unwrap();
+        for item in [stored(&backend, "x").await.unwrap(), d.keyring.lock().await.item("x").cloned().unwrap()] {
+            assert_eq!(&*item.secret, b"new", "the grant did not put the old secret back");
+            assert_eq!(item.acl, [GIT]);
+        }
+    }
+
+    #[tokio::test]
+    async fn two_replacing_creates_make_one_item() {
+        let (d, backend) = gated_daemon(None).await;
+        let create = |label: &'static str| {
+            let d = d.clone();
+            tokio::spawn(async move { d.create_item(LOGIN_COLLECTION, new_item(label, true), GIT).await })
+        };
+        let first = create("first");
+        backend.entered.notified().await;
+        let second = create("second");
+        settle().await;
+        backend.release.notify_one();
+        let path = first.await.unwrap().unwrap();
+        backend.entered.notified().await;
+        backend.release.notify_one();
+        assert_eq!(second.await.unwrap().unwrap(), path);
+        assert_eq!(backend.describe().await, "memory backend, 1 item(s)");
+        let id = parse_path(path.as_str()).unwrap().1.unwrap();
+        assert_eq!(d.keyring.lock().await.item(&id).unwrap().label, "second");
+    }
+
+    #[tokio::test]
+    async fn an_item_that_turns_up_under_the_gate_needs_its_own_permission() {
+        // The prompter fails: whoever is not listed in the item is refused.
+        let (d, backend) = gated_daemon(None).await;
+        let create = |label: &'static str, caller: &'static str| {
+            let d = d.clone();
+            tokio::spawn(async move { d.create_item(LOGIN_COLLECTION, new_item(label, true), caller).await })
+        };
+        let first = create("first", GIT);
+        backend.entered.notified().await;
+        let second = create("second", "/usr/bin/other");
+        settle().await;
+        backend.release.notify_one();
+        let path = first.await.unwrap().unwrap();
+        assert!(matches!(in_time(second).await.unwrap(), Err(SecretError::AccessDenied(_))));
+        let id = parse_path(path.as_str()).unwrap().1.unwrap();
+        assert_eq!(stored(&backend, &id).await.unwrap().label, "first");
+        assert_eq!(backend.describe().await, "memory backend, 1 item(s)");
+    }
+
+    /// A daemon holding item "x", whose first access prompt waits for the test.
+    async fn daemon_with_a_gated_prompt() -> (Arc<Daemon>, Arc<TestBackend>, ScriptedPinentry) {
+        let pin = ScriptedPinentry::with_gated_confirm();
+        let backend = Arc::new(TestBackend::new(false, false));
+        backend.inner.unlock("pw").await.unwrap();
+        backend.inner.put_item(&stored_item("x")).await.unwrap();
+        let d = daemon_over(&backend, pin.prompter(), Config::default()).await;
+        (d, backend, pin)
+    }
+
+    #[tokio::test]
+    async fn an_access_prompt_holds_up_no_other_write() {
+        let (d, backend, pin) = daemon_with_a_gated_prompt().await;
+        let replacing = tokio::spawn({
+            let d = d.clone();
+            async move { d.create_item(LOGIN_COLLECTION, new_item("replaced", true), GIT).await }
+        });
+        pin.entered().await;
+        // The item it asks about goes meanwhile: there is nothing left to replace.
+        in_time(d.delete_item("x")).await.unwrap();
+        pin.release().await;
+        let path = replacing.await.unwrap().unwrap();
+        assert_ne!(path.as_str(), item_path(LOGIN_COLLECTION, "x"));
+        assert_eq!(backend.describe().await, "memory backend, 1 item(s)");
+    }
+
+    #[tokio::test]
+    async fn a_history_question_holds_up_no_other_write_and_keeps_it() {
+        let (d, backend, pin) = daemon_with_a_gated_prompt().await;
+        *backend.asks.lock().unwrap() = Some(HistoryQuestion::EvictsForeign);
+        let setting = tokio::spawn(set_secret(d.clone(), "x", b"new"));
+        pin.entered().await;
+        *backend.asks.lock().unwrap() = None;
+        in_time(rename(&d, "x", "renamed")).await.unwrap();
+        pin.release().await;
+        setting.await.unwrap().unwrap();
+        let item = stored(&backend, "x").await.unwrap();
+        assert_eq!((item.label.as_str(), item.secret.as_slice()), ("renamed", b"new".as_slice()));
+        assert_eq!(*backend.answered.lock().unwrap(), [(HistoryQuestion::EvictsForeign, HistoryAnswer::WriteToLogin)]);
+    }
+
+    #[tokio::test]
+    async fn a_history_answer_counts_for_the_item_it_was_asked_about_only() {
+        let (d, backend, pin) = daemon_with_a_gated_prompt().await;
+        let git = |i: &mut ItemData| i.acl = vec![GIT.to_owned()];
+        d.update_item("x", git).await.unwrap();
+        *backend.asks.lock().unwrap() = Some(HistoryQuestion::EvictsForeign);
+        let replacing = tokio::spawn({
+            let d = d.clone();
+            async move { d.create_item(LOGIN_COLLECTION, new_item("replaced", true), GIT).await }
+        });
+        pin.entered().await;
+        // Another item takes the place of the one the user is asked about.
+        d.delete_item("x").await.unwrap();
+        let mut other = stored_item("y");
+        git(&mut other);
+        backend.inner.put_item(&other).await.unwrap();
+        d.keyring.lock().await.upsert(other);
+        *backend.asks.lock().unwrap() = None;
+        pin.release().await;
+        let path = replacing.await.unwrap().unwrap();
+        assert_eq!(path.as_str(), item_path(LOGIN_COLLECTION, "y"));
+        assert_eq!(stored(&backend, "y").await.unwrap().label, "replaced");
+        assert!(backend.answered.lock().unwrap().is_empty(), "written without the answer about x");
+    }
+
+    #[tokio::test]
+    async fn always_allow_asks_a_history_question_and_saves_the_rule() {
+        let state = tempfile::tempdir().unwrap();
+        let pin = ScriptedPinentry::new(true);
+        let (d, backend) = synced_daemon_and_backend(&[], pin.prompter(), state.path()).await;
+        *backend.asks.lock().unwrap() = Some(HistoryQuestion::FirstWriteBack);
+        d.authorize(GIT, "x", "read").await.unwrap();
+        assert_eq!(pin.confirms(), 3, "allow, remember, and the history question");
+        assert_eq!(stored(&backend, "x").await.unwrap().acl, [GIT]);
+    }
+
+    #[tokio::test]
+    async fn a_refresh_never_brings_back_what_a_write_replaced_meanwhile() {
+        let state = tempfile::tempdir().unwrap();
+        let none = Prompter::new("false", Duration::from_secs(1));
+        let (d, backend) = synced_daemon_and_backend(&[], none, state.path()).await;
+        backend.gated_refreshes.store(true, Ordering::Relaxed);
+        let refreshing = tokio::spawn({
+            let d = d.clone();
+            async move { d.refresh().await }
+        });
+        // The snapshot is taken, but not loaded yet.
+        backend.entered.notified().await;
+        let setting = tokio::spawn(set_secret(d.clone(), "x", b"new"));
+        settle().await;
+        backend.release.notify_one();
+        refreshing.await.unwrap();
+        setting.await.unwrap().unwrap();
+        // A later change of the same item starts from the new secret.
+        rename(&d, "x", "renamed").await.unwrap();
+        assert_eq!(&*stored(&backend, "x").await.unwrap().secret, b"new");
+    }
+
+    #[tokio::test]
+    async fn an_item_deleted_during_its_change_stays_deleted() {
+        for whole_collection in [false, true] {
+            let mut item = stored_item("x");
+            item.collection = "work".into();
+            let backend = Arc::new(TestBackend::new(true, false));
+            backend.inner.unlock("pw").await.unwrap();
+            backend.inner.create_collection("Work").await.unwrap();
+            backend.inner.put_item(&item).await.unwrap();
+            let d = daemon_over(&backend, Prompter::new("false", Duration::from_secs(1)), Config::default()).await;
+            let setting = tokio::spawn(set_secret(d.clone(), "x", b"new"));
+            backend.entered.notified().await;
+            let deleting = tokio::spawn({
+                let d = d.clone();
+                async move {
+                    if whole_collection {
+                        d.delete_collection("work", &["x".to_owned()]).await
+                    } else {
+                        d.delete_item("x").await
+                    }
+                }
+            });
+            settle().await;
+            backend.release.notify_one();
+            setting.await.unwrap().unwrap();
+            deleting.await.unwrap().unwrap();
+            assert!(d.keyring.lock().await.item("x").is_none(), "whole collection: {whole_collection}");
+            assert!(stored(&backend, "x").await.is_none());
+        }
     }
 
     fn plain_session(seq: u64, owner: &str) -> Arc<OpenSession> {

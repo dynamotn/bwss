@@ -353,6 +353,14 @@ changing are never clobbered. Then:
   notes where bwss meant to put an oversize secret. bwss never re-marks an
   item the user unmarked.
 
+Inside the daemon, changes take turns: creating, changing and deleting items,
+saving an "Always allow" and loading a pull each hold one lock from reading
+the keyring to updating it, so none starts from a copy another one replaces.
+It is never held while the user is asked (access, §6, or the password history,
+ADR 0016): the change then starts over from the keyring as it is after the
+answer, and a `CreateItem` with `replace` that finds another item by then
+needs permission for that one. Reading secrets and locking do not wait for it.
+
 ## 6. Access control
 
 - Every read of a secret (`GetSecret(s)`), every change (`SetSecret`,

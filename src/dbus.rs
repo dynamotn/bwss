@@ -384,8 +384,8 @@ impl ItemObj {
         self.daemon.authorize(&caller, &self.id, "change").await?;
         self.daemon
             .update_item(&self.id, move |i| {
-                i.secret = plain;
-                i.content_type = content_type;
+                i.secret.clone_from(&plain);
+                i.content_type.clone_from(&content_type);
             })
             .await
     }
@@ -416,7 +416,7 @@ impl ItemObj {
         let own = own_attributes(&value.into_iter().collect());
         let set = move |i: &mut crate::model::ItemData| {
             i.attributes.retain(|k, _| k.starts_with(PREFIX));
-            i.attributes.extend(own);
+            i.attributes.extend(own.clone());
         };
         self.edit(header, "change", set).await
     }
@@ -428,7 +428,7 @@ impl ItemObj {
 
     #[zbus(property)]
     async fn set_label(&mut self, value: String, #[zbus(header)] header: Option<Header<'_>>) -> zbus::fdo::Result<()> {
-        self.edit(header, "rename", move |i| i.label = value).await
+        self.edit(header, "rename", move |i| i.label.clone_from(&value)).await
     }
 
     #[zbus(property)]
@@ -447,7 +447,7 @@ impl ItemObj {
         &self,
         header: Option<Header<'_>>,
         action: &str,
-        f: impl FnOnce(&mut crate::model::ItemData),
+        f: impl Fn(&mut crate::model::ItemData),
     ) -> zbus::fdo::Result<()> {
         // Properties.Set always passes its header; without one there is no caller to check.
         let Some(header) = header else { return Err(zbus::fdo::Error::AccessDenied("no caller".into())) };
