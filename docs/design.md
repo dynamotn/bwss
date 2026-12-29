@@ -915,8 +915,8 @@ a pull that holds the change lock (§5.6) or for the server. So:
 
 - Nothing a property needs may wait for the tree. Every change of the keyring
   leaves what to export and signal in one queue, in the order of the changes;
-  creating, deleting, refreshing and unlocking wait until it is worked off,
-  changing an item does not, so its reply can come before `ItemChanged`.
+  creating, deleting and refreshing wait until it is worked off, changing an
+  item does not, so its reply can come before `ItemChanged`.
 - Interface methods never take `&mut self`: zbus locks that interface for it
   alone, which a method of the same object that waits for the tree never lets go.
 - Adding or removing an object never stands in line for the tree, where it would
@@ -927,7 +927,8 @@ a pull that holds the change lock (§5.6) or for the server. So:
 - What still waits for such a setter to end: calls that need a new object or
   remove one (`OpenSession`, `CreateItem`, `CreateCollection`, deleting, a new
   prompt). Everything else is answered. A lock waits at most one second for the
-  bus, after everything is locked, and so does a shutdown.
+  bus, after everything is locked, and so do a shutdown and an unlock, which
+  can then end before the objects of new items are there.
 
 `UnlockWithPassword` is refused, before the password is tried, unless the
 caller (identified as in §6) runs the daemon's own executable

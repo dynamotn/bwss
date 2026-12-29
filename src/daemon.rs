@@ -575,7 +575,8 @@ impl Daemon {
         drop(keyring);
         self.prune_confirmations().await;
         self.touch();
-        self.publish().await;
+        // As in `lock`: the callers hold `unlock_gate`, and no unlock waits for a property set.
+        let _ = tokio::time::timeout(Duration::from_secs(1), self.publish_later()).await;
         tracing::info!("keyring unlocked");
         Ok(())
     }

@@ -1322,6 +1322,50 @@ pub(crate) mod tests {
         assert_answers(&peer).await;
     }
 
+    #[tokio::test]
+    async fn an_unlock_beside_a_property_set_that_waits_completes() {
+        let backend = Arc::new(MemoryBackend::new("abc100%"));
+        // It answers with that password.
+        let pinentry = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/pinentry/chunked_pin.sh");
+        let prompter = Prompter::new(pinentry, Duration::from_secs(5));
+        let d = Daemon::new(Keyring::new(None, None), backend, prompter, Config::default());
+        let peer = put_on_a_socket(&d, &[]).await;
+        d.unlock_with_password("abc100%").await.unwrap();
+        let (_, item) = session_item(&d, &peer, b"s").await;
+        let prompt = PromptObj::register(&d, Some(":1.7".into()), unlock_action()).await.unwrap();
+        let gate = d.session_gate.lock().await;
+        let set = set_label(&peer, item.as_str(), ITEM);
+        a_moment().await;
+        // It waits for the setter, and what comes after it waits in line.
+        let creating = tokio::spawn({
+            let d = d.clone();
+            async move { d.create_collection("Work").await.is_ok() }
+        });
+        a_moment().await;
+        in_time(d.lock()).await;
+        let mut messages = zbus::MessageStream::from(&peer);
+        let call = zbus::Message::method_call(prompt.as_str(), "Prompt");
+        let call = call.interface("org.freedesktop.Secret.Prompt").sender(":1.7");
+        in_time(peer.send(&call.build(&("",)).unwrap())).await.unwrap();
+        let completed = async {
+            loop {
+                let msg = next_message(&mut messages).await;
+                if msg.header().member().is_some_and(|m| m.as_str() == "Completed") {
+                    break msg.body().deserialize::<(bool, OwnedVariant)>().unwrap().0;
+                }
+            }
+        };
+        assert!(!in_time(completed).await, "unlocked, not dismissed");
+        assert!(d.keyring.lock().await.is_unlocked());
+        in_time(d.unlock_with_password_throttled("abc100%")).await.unwrap();
+        assert!(!set.is_finished() && !creating.is_finished(), "they still wait");
+        drop(gate);
+        for ended in [set, creating] {
+            assert!(in_time(ended).await.unwrap());
+        }
+        assert_answers(&peer).await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn one_change_of_the_object_tree_tries_at_a_time() {
         let prompter = Prompter::new("false", Duration::from_secs(1));
