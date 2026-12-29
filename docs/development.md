@@ -7,8 +7,12 @@ cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets
 cargo test --locked --workspace                       # unit tests, pam_bwss included
 cargo test --locked --release perf -- --ignored --nocapture   # performance budgets
-cargo test --features vectors vectors::               # dybw-core conformance vectors
+scripts/vectors.sh                                    # dybw-core conformance vectors
 ```
+
+`scripts/vectors.sh` runs the vectors of the dybw-core commit pinned in
+`Cargo.lock`, from cargo's own checkout of it. To run others, set
+`DYBW_VECTORS_DIR` and use `cargo test --features vectors vectors::`.
 
 A plain `cargo build` or `cargo test` covers bwss alone; pass `--workspace`
 to include `pam_bwss`. The minimum supported Rust version is 1.89
@@ -73,8 +77,8 @@ writable.
 
 CI runs the same checks on both forges:
 
-- **GitHub** (`.github/workflows/`): fmt and clippy; unit tests on x86_64,
-  aarch64 and macOS; `cargo audit`; an MSRV check against `rust-version`;
+- **GitHub** (`.github/workflows/`): fmt and clippy; unit tests and the
+  conformance vectors on x86_64, aarch64 and macOS; `cargo audit`; an MSRV check against `rust-version`;
   the end-to-end suite against a Vaultwarden service container; and the
   100% coverage gate, `pam_bwss` included, which uploads `lcov.info`. It
   also builds static musl binaries for x86_64 and aarch64, and a `v*` tag

@@ -59,6 +59,7 @@ test:
   extends: .cargo-cache
   script:
     - cargo test --locked --workspace
+    - scripts/vectors.sh
     - cargo test --locked --release perf -- --ignored --nocapture
 
 e2e:

@@ -1288,8 +1288,8 @@ file is migrated like any older bwss config, with `bwss config migrate`
   - a cloned item does not change which item apps see;
   - all existing scenarios from `legacy` (unlock, ACL, offline queue,
     locked index, collections, sessions).
-- **Conformance vectors** (`cargo test --features vectors vectors::`, with
-  `DYBW_VECTORS_DIR`): dybw-core's read, write and sync vectors run through
+- **Conformance vectors** (`scripts/vectors.sh`, in CI on both forges): the
+  pinned dybw-core commit's read, write and sync vectors run through
   bwss's glue; the only failures allowed are listed in
   `tests/vectors-expected-failures.txt`.
 - `cargo fmt --check`, `cargo clippy --locked --all-targets`,
