@@ -8,8 +8,17 @@ pub struct HttpPort {
 
 impl HttpPort {
     pub fn new() -> Result<Self, PortError> {
+        Self::with_limits(Duration::from_secs(30), Duration::from_secs(300))
+    }
+
+    /// `idle` bounds the wait for the response's headers and then each gap
+    /// between two reads of its body, so a large `/sync` on a slow link is not
+    /// cut off while it moves; `total` bounds the whole request, so a server
+    /// that trickles bytes cannot hold a call forever.
+    fn with_limits(idle: Duration, total: Duration) -> Result<Self, PortError> {
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
+            .read_timeout(idle)
+            .timeout(total)
             .connect_timeout(Duration::from_secs(10))
             // A redirect could carry the API key to another host.
             .redirect(reqwest::redirect::Policy::none())
@@ -76,7 +85,7 @@ impl Http for HttpPort {
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used, reason = "tests")]
+#[expect(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -93,6 +102,55 @@ mod tests {
             let _ = s.shutdown().await;
         });
         url
+    }
+
+    /// Answers one connection with `parts`, `gap` before each, and leaves it
+    /// open while the handle lives.
+    async fn serve_slowly(
+        parts: Vec<&'static [u8]>,
+        gap: Duration,
+    ) -> (String, tokio::task::JoinHandle<tokio::net::TcpStream>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/x", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            for part in parts {
+                tokio::time::sleep(gap).await;
+                s.write_all(part).await.unwrap();
+            }
+            s
+        });
+        (url, server)
+    }
+
+    #[tokio::test]
+    async fn a_slow_body_passes_and_a_stalled_answer_fails() {
+        let idle = Duration::from_secs(1);
+        let http = HttpPort::with_limits(idle, idle * 60).unwrap();
+        // Two seconds in all, never one without a byte.
+        let mut parts = vec![&b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n"[..]];
+        parts.extend([&b"x"[..]; 9]);
+        let (url, _open) = serve_slowly(parts, idle / 5).await;
+        assert_eq!(http.send(get(url, 9)).await.unwrap().body.as_slice(), b"xxxxxxxxx");
+        // It stops in the body, or never sends the headers.
+        for parts in [vec![&b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nx"[..]], vec![]] {
+            let (url, _open) = serve_slowly(parts, Duration::ZERO).await;
+            let sent = tokio::time::timeout(idle * 20, http.send(get(url, 9))).await;
+            let e = sent.expect("the port gives up on its own").err().unwrap();
+            assert!(e.0.starts_with("network: "), "{e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_trickling_body_ends_at_the_total_limit() {
+        let (idle, total) = (Duration::from_secs(10), Duration::from_secs(1));
+        let http = HttpPort::with_limits(idle, total).unwrap();
+        // Four seconds of body, a byte every 100 ms: the idle limit never ends it.
+        let mut parts = vec![&b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n"[..]];
+        parts.extend([&b"x"[..]; 40]);
+        let (url, _open) = serve_slowly(parts, total / 10).await;
+        let e = http.send(get(url, 40)).await.err().unwrap();
+        assert!(e.0.starts_with("network: "), "{e}");
     }
 
     fn get(url: String, max_body: usize) -> HttpRequest {
