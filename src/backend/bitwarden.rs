@@ -1624,6 +1624,7 @@ impl Bitwarden {
     }
 
     pub(crate) async fn refresh(&self) -> Result<Option<Snapshot>, BackendError> {
+        let generation = self.lock_generation.load(Ordering::SeqCst);
         if self.state.lock().await.is_none() {
             return Err(BackendError::Locked);
         }
@@ -1654,10 +1655,9 @@ impl Bitwarden {
                 Some(client) => client.revision_date().await.ok(),
                 None => None,
             };
-            let mut guard = self.state.lock().await;
-            let state = guard.as_mut().ok_or(BackendError::Locked)?;
-            if revision.is_some() && revision == state.revision {
-                return Ok(state.unserved());
+            let known = self.state.lock().await.as_ref().ok_or(BackendError::Locked)?.revision.clone();
+            if revision.is_some() && revision == known {
+                return Ok(self.state_since(generation, &mut *self.state.lock().await)?.unserved());
             }
         }
         {
@@ -1676,7 +1676,19 @@ impl Bitwarden {
         if let Err(e) = self.flush_queue().await {
             tracing::info!("queued changes stay queued: {e}");
         }
-        self.view_changes().await
+        Ok(self.state_since(generation, &mut *self.state.lock().await)?.unserved())
+    }
+
+    /// The state in `guard`, unless a lock came after `generation`: the daemon
+    /// drops what a call from before it returns, even when it is unlocked
+    /// again, so nothing of that may count as handed out.
+    fn state_since<'a>(
+        &self,
+        generation: u64,
+        guard: &'a mut Option<Unlocked>,
+    ) -> Result<&'a mut Unlocked, BackendError> {
+        let same = self.lock_generation.load(Ordering::SeqCst) == generation;
+        guard.as_mut().filter(|_| same).ok_or(BackendError::Locked)
     }
 
     /// The keyring, when it changed in a way the daemon has not been told: a
@@ -1711,12 +1723,13 @@ impl Bitwarden {
         item: &ItemData,
         answer: Option<(HistoryQuestion, HistoryAnswer)>,
     ) -> Result<ItemData, BackendError> {
+        let generation = self.lock_generation.load(Ordering::SeqCst);
         let mut queue = self.queue.lock().await;
         let result = self.put_locked(&mut queue, item, answer).await;
         self.forget_if_locked(&mut queue).await;
         result?;
         let mut guard = self.state.lock().await;
-        let state = guard.as_mut().ok_or(BackendError::Locked)?;
+        let state = self.state_since(generation, &mut guard)?;
         let shown = state.built.marked.get(&item.id).map_or_else(|| item.clone(), |m| m.item.clone());
         // The daemon takes it over, so only other differences are left to report.
         if let Some(served) = state.served.items.iter_mut().find(|i| i.id == shown.id) {

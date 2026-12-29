@@ -789,7 +789,7 @@ impl Daemon {
             Err(e) => {
                 tracing::debug!("refresh failed: {e}");
                 // It may have sent or dropped queued changes before that.
-                self.backend.view_changes().await.unwrap_or_default()
+                return self.resync(gate).await;
             }
         };
         self.show(gate, locks, snap).await;
@@ -800,6 +800,10 @@ impl Daemon {
     /// daemon knows of, before any other change starts from the old copy.
     async fn resync(self: &Arc<Self>, gate: MutexGuard<'_, ()>) {
         let locks = self.locks.load(Ordering::SeqCst);
+        // What it could not take over would count as handed out all the same.
+        if !self.keyring.lock().await.is_unlocked() {
+            return;
+        }
         let snap = self.backend.view_changes().await.unwrap_or_default();
         self.show(gate, locks, snap).await;
         self.publish_later();
@@ -1511,6 +1515,8 @@ mod tests {
         unlocks: AtomicU64,
         locks: AtomicU64,
         refreshes: AtomicU64,
+        /// How many times the changes were asked for.
+        views: AtomicU64,
         /// `unlock` and `refresh` do their work, then wait at the gate like a gated `put_item`.
         gated_unlocks: AtomicBool,
         gated_refreshes: AtomicBool,
@@ -1546,6 +1552,7 @@ mod tests {
                 unlocks: AtomicU64::new(0),
                 locks: AtomicU64::new(0),
                 refreshes: AtomicU64::new(0),
+                views: AtomicU64::new(0),
                 gated_unlocks: AtomicBool::new(false),
                 gated_refreshes: AtomicBool::new(false),
                 unreachable_unlocks: AtomicU64::new(0),
@@ -1591,6 +1598,10 @@ mod tests {
                 self.release.notified().await;
             }
             Ok(snap)
+        }
+        async fn view_changes(&self) -> Result<Option<Snapshot>, BackendError> {
+            self.views.fetch_add(1, Ordering::Relaxed);
+            self.inner.view_changes().await
         }
         async fn create_collection(&self, label: &str) -> Result<CollectionData, BackendError> {
             self.inner.create_collection(label).await
@@ -1812,6 +1823,17 @@ mod tests {
         backend.release.notify_one();
         refreshing.await.unwrap();
         assert!(!d.keyring.lock().await.is_unlocked(), "the snapshot read before the lock stays out");
+    }
+
+    #[tokio::test]
+    async fn a_locked_keyring_leaves_the_changes_to_a_later_pull() {
+        let (d, backend) = gated_daemon(None).await;
+        d.resync(d.write_gate.lock().await).await;
+        assert_eq!(backend.views.load(Ordering::Relaxed), 1);
+        // The backend can be unlocked again by now, and would count them as handed out.
+        d.lock().await;
+        d.resync(d.write_gate.lock().await).await;
+        assert_eq!(backend.views.load(Ordering::Relaxed), 1, "not asked for");
     }
 
     #[tokio::test]

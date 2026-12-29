@@ -3773,3 +3773,43 @@ async fn a_property_set_that_finds_its_item_gone_ends() {
     assert!(d.keyring.lock().await.item("gh").is_none());
     assert_answers(&peer).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pull_that_outlives_a_lock_and_an_unlock_hides_no_change() {
+    let t = TwoDevices::new().await;
+    let item = t.on_the_server().await;
+    let syncs = t.fake.count("GET", "/api/sync");
+    let mut gate = Gate::hold(&t.fake, "GET", "/api/accounts/revision-date");
+    let d = t.d.clone();
+    let refreshing = tokio::spawn(async move { d.refresh().await });
+    gate.arrived().await;
+    let d = t.d.clone();
+    let locking = tokio::spawn(async move { d.lock().await });
+    let ended = async {
+        while t.d.keyring.lock().await.is_unlocked() || !matches!(t.here.acl_trust().await, Err(BackendError::Locked)) {
+            tokio::task::yield_now().await;
+        }
+        let d = t.d.clone();
+        let unlocking = tokio::spawn(async move { d.unlock_with_password(PASSWORD).await });
+        // Changed elsewhere after the unlock read the vault, and seen by the old pull first.
+        while t.fake.count("GET", "/api/sync") == syncs {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // It installs its keys, then waits for the client the old pull holds.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        t.other.put_item(&ItemData { secret: Zeroizing::new(b"new".to_vec()), ..item }).await.unwrap();
+        // So the old pull reads the vault again.
+        t.fake.fault("GET", "/api/accounts/revision-date", 503, 1);
+        gate.open();
+        refreshing.await.unwrap();
+        locking.await.unwrap();
+        unlocking.await.unwrap().unwrap();
+        t.d.refresh().await;
+        assert_eq!(t.served().await.0, "new");
+        // The lock dropped what was confirmed in memory.
+        t.d.grant(GIT, &t.id).await;
+        t.rename(GIT, "renamed").await.unwrap();
+        assert_eq!(shown(&t.on_the_server().await).0, "new", "the old secret was not put back");
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), ended).await.unwrap();
+}
