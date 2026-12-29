@@ -7,7 +7,8 @@ After=graphical-session.target
 [Service]
 Type=dbus
 BusName=org.freedesktop.secrets
-ExecStart=%h/.cargo/bin/bwss daemon
+# `cargo install` puts bwss in %h/.cargo/bin instead: change this line then.
+ExecStart=%h/.local/bin/bwss daemon
 Restart=on-failure
 # The daemon holds decrypted secrets while unlocked.
 NoNewPrivileges=yes

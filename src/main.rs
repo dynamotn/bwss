@@ -1000,6 +1000,15 @@ mod tests {
         timer.abort();
     }
 
+    #[test]
+    fn the_systemd_unit_runs_the_binary_the_readme_installs() {
+        let (unit, readme) = (include_str!("../contrib/bwss.service"), include_str!("../README.md"));
+        assert!(readme.contains("\ninstall -Dm755 bwss ~/.local/bin/bwss\n"));
+        assert!(unit.contains("\nExecStart=%h/.local/bin/bwss daemon\n"));
+        // What it tells those who used `cargo install` still finds something to replace.
+        assert!(readme.contains("\nsed -i 's|%h/.local/bin/bwss|%h/.cargo/bin/bwss|' "));
+    }
+
     #[tokio::test]
     async fn the_hub_token_never_reaches_the_log() {
         use crate::core_ports::events::{WsEvents, test_hub};

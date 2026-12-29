@@ -114,15 +114,20 @@ then install the systemd unit and the D-Bus activation file:
 install -Dm644 contrib/bwss.service ~/.config/systemd/user/bwss.service
 install -Dm644 contrib/org.freedesktop.secrets.service \
   ~/.local/share/dbus-1/services/org.freedesktop.secrets.service
-systemctl --user daemon-reload
-systemctl --user enable --now bwss.service
 ```
 
-The unit runs `~/.cargo/bin/bwss`. If you installed the prebuilt binary in
-`~/.local/bin`, point it there before `daemon-reload`:
+The unit runs `~/.local/bin/bwss`, where step 1 installs the prebuilt
+binary. If you installed with `cargo install`, point it to `~/.cargo/bin`:
 
 ```sh
-sed -i 's|%h/.cargo/bin/bwss|%h/.local/bin/bwss|' ~/.config/systemd/user/bwss.service
+sed -i 's|%h/.local/bin/bwss|%h/.cargo/bin/bwss|' ~/.config/systemd/user/bwss.service
+```
+
+Then start it:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now bwss.service
 ```
 
 ### 4. Unlock
