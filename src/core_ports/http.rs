@@ -33,6 +33,13 @@ fn net(e: reqwest::Error) -> PortError {
     PortError(format!("network: {}", e.without_url()))
 }
 
+/// `body` itself, not a copy of it: a login's holds the client secret, and is
+/// wiped once the last clone reqwest keeps (for a retry on a new connection)
+/// is dropped.
+fn owned_body(body: Zeroizing<Vec<u8>>) -> reqwest::Body {
+    bytes::Bytes::from_owner(body).into()
+}
+
 impl Http for HttpPort {
     fn refuses_redirects(&self) -> bool {
         true
@@ -50,8 +57,8 @@ impl Http for HttpPort {
         for (k, v) in &req.headers {
             r = r.header(k, v);
         }
-        if let Some(body) = &req.body {
-            r = r.body(body.to_vec());
+        if let Some(body) = req.body {
+            r = r.body(owned_body(body));
         }
         let mut res = r.send().await.map_err(net)?;
         let status = res.status();
@@ -155,6 +162,15 @@ mod tests {
 
     fn get(url: String, max_body: usize) -> HttpRequest {
         HttpRequest { method: Method::Get, url, headers: vec![("X-T".into(), "1".into())], body: None, max_body }
+    }
+
+    #[test]
+    fn a_request_body_is_moved_not_copied() {
+        let body = Zeroizing::new(b"client_secret=s".to_vec());
+        let at = body.as_ptr();
+        let sent = owned_body(body);
+        let sent = sent.as_bytes().unwrap();
+        assert_eq!((sent.as_ptr(), sent), (at, &b"client_secret=s"[..]));
     }
 
     #[tokio::test]
