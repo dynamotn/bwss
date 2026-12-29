@@ -376,6 +376,11 @@ needs permission for that one. Reading secrets and locking do not wait for it.
   checks the caller's executable against `bwss:acl`. Anyone else gets a
   fail-closed pinentry confirmation: "Allow / Deny", then "Always allow /
   Only this time". Only an explicit OK grants anything.
+- **When it is checked.** A change is checked when its turn comes (§5.6), not
+  when it arrives: a line that allowed it may have been revoked by the pull it
+  waited for. It then needs a line that counts now, or the user's own yes to
+  this very request ("Only this time" included), which lasts for that request.
+  After a history question it is checked again.
 - **Caller identity.** A unique bus name is pinned to the process behind
   it: pid, start time (`/proc/<pid>/stat` field 22) and identity (below).
   The pid comes from `GetConnectionCredentials`: through its `ProcessFD`

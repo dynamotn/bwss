@@ -2498,6 +2498,7 @@ async fn a_worker_that_locks_after_a_panic_locks_the_daemon() {
 }
 
 const GIT: &str = "/usr/bin/git";
+const SSH: &str = "/usr/bin/ssh";
 
 /// A daemon and a second device on one account. The daemon created `id` for
 /// git, with the secret "old".
@@ -2557,19 +2558,28 @@ impl TwoDevices {
         self.other.put_item(&item).await.unwrap();
     }
 
-    /// Changes the fields of the item on the server, as another device would.
-    fn edit_fields(&self, edit: impl FnOnce(&mut Vec<Value>)) {
+    async fn rename(&self, caller: &str, label: &'static str) -> Result<(), crate::daemon::SecretError> {
+        self.d.update_item(&self.id, (caller, "change"), |i| i.label = label.into()).await
+    }
+
+    /// Puts `value` in the item's `bwss:acl` on the server, as another device
+    /// would, and returns what was there.
+    fn set_acl_elsewhere(&self, value: Value) -> Value {
         self.fake.with(|s| {
             s.rev += 1;
             let rev = s.revision();
             let c = s.sync["ciphers"].as_array_mut().unwrap().last_mut().unwrap();
-            edit(c["fields"].as_array_mut().unwrap());
             c["revisionDate"] = json!(rev);
-        });
+            let is_acl =
+                |f: &&mut Value| self.user.decrypt_str(f["name"].as_str().unwrap()).unwrap().as_str() == "bwss:acl";
+            let field = c["fields"].as_array_mut().unwrap().iter_mut().find(is_acl).unwrap();
+            std::mem::replace(&mut field["value"], value)
+        })
     }
 
-    async fn rename(&self, label: &'static str) -> Result<(), crate::daemon::SecretError> {
-        self.d.update_item(&self.id, |i| i.label = label.into()).await
+    /// Another device takes every line out but ssh's; returns what was there.
+    fn revoke_git_elsewhere(&self) -> Value {
+        self.set_acl_elsewhere(json!(self.user.encrypt_str(SSH, &OsRandom).unwrap()))
     }
 }
 
@@ -2581,9 +2591,9 @@ fn shown(item: &ItemData) -> (String, Vec<String>) {
 async fn a_secret_merged_into_a_label_write_is_served_and_never_put_back() {
     let t = TwoDevices::new().await;
     t.set_secret_elsewhere(b"new").await;
-    t.rename("one").await.unwrap();
+    t.rename(GIT, "one").await.unwrap();
     assert_eq!(t.served().await.0, "new", "served at once, not after the next pull");
-    t.rename("two").await.unwrap();
+    t.rename(GIT, "two").await.unwrap();
     let item = t.on_the_server().await;
     assert_eq!((shown(&item).0.as_str(), item.label.as_str()), ("new", "two"));
 }
@@ -2591,21 +2601,44 @@ async fn a_secret_merged_into_a_label_write_is_served_and_never_put_back() {
 #[tokio::test]
 async fn a_line_revoked_elsewhere_goes_with_the_next_write_and_so_does_its_confirmation() {
     let t = TwoDevices::new().await;
-    t.d.authorize(GIT, &t.id, "read").await.unwrap();
-    let mut line = None;
-    t.edit_fields(|fields| {
-        let is_acl = |f: &Value| t.user.decrypt_str(f["name"].as_str().unwrap()).unwrap().as_str() == "bwss:acl";
-        line = Some(fields.remove(fields.iter().position(is_acl).unwrap()));
-    });
-    t.rename("one").await.unwrap();
-    assert!(t.served().await.1.is_empty(), "the daemon no longer lists it");
-    t.rename("two").await.unwrap();
-    assert!(t.on_the_server().await.acl.is_empty(), "and never grants it again");
+    t.d.grant(SSH, &t.id).await;
+    let before = t.revoke_git_elsewhere();
+    t.rename(SSH, "one").await.unwrap();
+    assert_eq!(t.served().await.1, [SSH], "the daemon no longer lists git");
+    t.rename(SSH, "two").await.unwrap();
+    assert_eq!(t.on_the_server().await.acl, [SSH], "and never grants it again");
     // Added back elsewhere before this device pulled: a new line, asked about again.
-    t.edit_fields(|fields| fields.extend(line));
+    t.set_acl_elsewhere(before);
     t.d.refresh().await;
-    assert_eq!(t.served().await.1, [GIT]);
+    assert_eq!(t.served().await.1, [GIT, SSH]);
     assert!(t.d.authorize(GIT, &t.id, "read").await.is_err(), "its old confirmation is gone");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_that_waits_for_the_pull_that_revokes_its_line_is_refused() {
+    for delete in [false, true] {
+        let t = TwoDevices::new().await;
+        t.d.grant(SSH, &t.id).await;
+        t.revoke_git_elsewhere();
+        let mut gate = Gate::hold(&t.fake, "GET", "/api/sync?excludeDomains=true");
+        let d = t.d.clone();
+        let pulling = tokio::spawn(async move { d.refresh().await });
+        gate.arrived().await;
+        t.d.authorize(GIT, &t.id, "change").await.unwrap();
+        let (d, id) = (t.d.clone(), t.id.clone());
+        let writing = tokio::spawn(async move {
+            if delete {
+                return d.delete_item(&id, GIT).await;
+            }
+            d.update_item(&id, (GIT, "change"), |i| i.secret = Zeroizing::new(b"written".to_vec())).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        gate.open();
+        pulling.await.unwrap();
+        let refused = writing.await.unwrap();
+        assert!(matches!(refused, Err(crate::daemon::SecretError::AccessDenied(_))), "{refused:?}");
+        assert_eq!(shown(&t.on_the_server().await), ("old".to_owned(), vec![SSH.to_owned()]));
+    }
 }
 
 #[tokio::test]
@@ -2613,9 +2646,9 @@ async fn a_refused_write_shows_what_it_reread() {
     let t = TwoDevices::new().await;
     t.set_secret_elsewhere(b"new").await;
     t.fake.fault("PUT", "/api/ciphers/", 403, 1);
-    assert!(t.rename("one").await.is_err());
+    assert!(t.rename(GIT, "one").await.is_err());
     assert_eq!(t.served().await.0, "new", "before any pull, so no change can start from the old copy");
-    t.rename("two").await.unwrap();
+    t.rename(GIT, "two").await.unwrap();
     assert_eq!(shown(&t.on_the_server().await).0, "new");
 }
 
@@ -2623,7 +2656,7 @@ async fn a_refused_write_shows_what_it_reread() {
 async fn a_queued_secret_the_server_refuses_is_not_served_even_when_the_pull_fails() {
     let t = TwoDevices::new().await;
     t.fake.with(|s| s.fail_puts = true);
-    t.d.update_item(&t.id, |i| i.secret = Zeroizing::new(b"queued".to_vec())).await.unwrap();
+    t.d.update_item(&t.id, (GIT, "change"), |i| i.secret = Zeroizing::new(b"queued".to_vec())).await.unwrap();
     assert_eq!(t.served().await.0, "queued");
     t.fake.with(|s| {
         s.fail_puts = false;
@@ -2644,20 +2677,21 @@ async fn a_cancelled_secret_is_neither_served_nor_sent_again() {
     let b = Arc::new(BitwardenBackend::new(&config, creds, &paths).unwrap());
     let prompter = crate::prompter::Prompter::new("false", std::time::Duration::from_secs(1));
     let keyring = crate::keyring::Keyring::new(None, None);
-    let d = crate::daemon::Daemon::new(keyring, b.clone(), prompter, Config::default());
+    let config = Config { acl: crate::config::AclMode::Off, ..Config::default() };
+    let d = crate::daemon::Daemon::new(keyring, b.clone(), prompter, config);
     d.unlock_with_password(PASSWORD).await.unwrap();
     d.lock().await;
     // Unlocked from the offline copy, a write is queued before it can ask.
     fake.with(|s| s.down = true);
     d.unlock_with_password(PASSWORD).await.unwrap();
-    d.update_item("gh", |i| i.secret = Zeroizing::new(b"queued".to_vec())).await.unwrap();
+    d.update_item("gh", (GIT, "change"), |i| i.secret = Zeroizing::new(b"queued".to_vec())).await.unwrap();
     fake.with(|s| s.down = false);
     d.refresh().await;
     assert_eq!(b.queued_question("gh").await.unwrap(), Some(HistoryQuestion::FirstWriteBack));
     d.answer_queued("gh", "cancel").await.unwrap();
     assert_eq!(&*d.keyring.lock().await.item("gh").unwrap().secret, b"pw");
     // Sent with the secret, this would ask the question again, and be refused.
-    d.update_item("gh", |i| i.label = "Renamed".into()).await.unwrap();
+    d.update_item("gh", (GIT, "change"), |i| i.label = "Renamed".into()).await.unwrap();
     assert_eq!(user.decrypt_str(fake.cipher("c1")["login"]["password"].as_str().unwrap()).unwrap().as_str(), "pw");
 }
 

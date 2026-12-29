@@ -258,15 +258,8 @@ pub struct CollectionObj {
 #[interface(name = "org.freedesktop.Secret.Collection")]
 impl CollectionObj {
     async fn delete(&self, #[zbus(header)] header: Header<'_>) -> Result<OwnedObjectPath, SecretError> {
-        // Deleting a collection deletes its items: the caller needs the same
-        // permission it would need to delete each one of them.
         let caller = self.daemon.caller(&header).await;
-        let ids = self.daemon.keyring.lock().await.items_in(&self.id);
-        for id in &ids {
-            self.daemon.authorize(&caller, id, "delete").await?;
-        }
-        // Only these may go: an item that joins meanwhile was not authorized.
-        self.daemon.delete_collection(&self.id, &ids).await?;
+        self.daemon.delete_collection(&self.id, &caller).await?;
         Ok(no_prompt())
     }
 
@@ -350,8 +343,7 @@ pub struct ItemObj {
 impl ItemObj {
     async fn delete(&self, #[zbus(header)] header: Header<'_>) -> Result<OwnedObjectPath, SecretError> {
         let caller = self.daemon.caller(&header).await;
-        self.daemon.authorize(&caller, &self.id, "delete").await?;
-        self.daemon.delete_item(&self.id).await?;
+        self.daemon.delete_item(&self.id, &caller).await?;
         Ok(no_prompt())
     }
 
@@ -381,9 +373,8 @@ impl ItemObj {
     async fn set_secret(&self, secret: WireSecret, #[zbus(header)] header: Header<'_>) -> Result<(), SecretError> {
         let (plain, content_type) = self.daemon.decode_secret(&secret, sender(&header).as_deref())?;
         let caller = self.daemon.caller(&header).await;
-        self.daemon.authorize(&caller, &self.id, "change").await?;
         self.daemon
-            .update_item(&self.id, move |i| {
+            .update_item(&self.id, (&caller, "change"), move |i| {
                 i.secret.clone_from(&plain);
                 i.content_type.clone_from(&content_type);
             })
@@ -452,9 +443,8 @@ impl ItemObj {
         // Properties.Set always passes its header; without one there is no caller to check.
         let Some(header) = header else { return Err(zbus::fdo::Error::AccessDenied("no caller".into())) };
         let caller = self.daemon.caller(&header).await;
-        let to_fdo = |e: SecretError| zbus::fdo::Error::Failed(format!("{e:?}"));
-        self.daemon.authorize(&caller, &self.id, action).await.map_err(to_fdo)?;
-        self.daemon.update_item(&self.id, f).await.map_err(to_fdo)
+        let done = self.daemon.update_item(&self.id, (&caller, action), f).await;
+        done.map_err(|e| zbus::fdo::Error::Failed(format!("{e:?}")))
     }
 }
 
@@ -1097,16 +1087,15 @@ mod tests {
         assert_eq!(next_signal(&mut signals).await, ("ItemCreated".into(), vpn.to_string()));
         assert!(on_bus::<ItemObj>(&d, vpn.as_str()).await);
         let vpn_id = parse_path(vpn.as_str()).unwrap().1.unwrap();
-        d.update_item(&vpn_id, |i| i.label = "VPN".into()).await.unwrap();
+        d.update_item(&vpn_id, (git, "change"), |i| i.label = "VPN".into()).await.unwrap();
         assert_eq!(next_signal(&mut signals).await, ("ItemChanged".into(), vpn.to_string()));
-        d.delete_item(&vpn_id).await.unwrap();
+        d.delete_item(&vpn_id, git).await.unwrap();
         assert_eq!(next_signal(&mut signals).await, ("ItemDeleted".into(), vpn.to_string()));
         assert!(!on_bus::<ItemObj>(&d, vpn.as_str()).await);
 
         let wifi = d.create_item("work", item("wifi"), git).await.unwrap();
         assert_eq!(next_signal(&mut signals).await, ("ItemCreated".into(), wifi.to_string()));
-        let wifi_id = parse_path(wifi.as_str()).unwrap().1.unwrap();
-        d.delete_collection("work", std::slice::from_ref(&wifi_id)).await.unwrap();
+        d.delete_collection("work", git).await.unwrap();
         assert_eq!(next_signal(&mut signals).await, ("CollectionDeleted".into(), work.to_string()));
         assert_eq!(next_signal(&mut signals).await, ("ItemDeleted".into(), wifi.to_string()));
         assert!(!on_bus::<CollectionObj>(&d, work.as_str()).await && !on_bus::<ItemObj>(&d, wifi.as_str()).await);
@@ -1115,7 +1104,7 @@ mod tests {
         let mail = d.create_item(LOGIN_COLLECTION, item("mail"), git).await.unwrap();
         assert_eq!(next_signal(&mut signals).await, ("ItemCreated".into(), mail.to_string()));
         d.conn().object_server().remove::<ItemObj, _>(mail.as_str()).await.unwrap();
-        d.delete_item(&parse_path(mail.as_str()).unwrap().1.unwrap()).await.unwrap();
+        d.delete_item(&parse_path(mail.as_str()).unwrap().1.unwrap(), git).await.unwrap();
         assert_eq!(next_signal(&mut signals).await, ("ItemDeleted".into(), mail.to_string()));
     }
 
@@ -1130,10 +1119,10 @@ mod tests {
         mail.id = "mail".into();
         d.keyring.lock().await.upsert(mail);
         let mail = item_path(LOGIN_COLLECTION, "mail");
-        d.update_item(&wifi_id, |i| i.label = "Wi-Fi".into()).await.unwrap();
+        d.update_item(&wifi_id, (git, "change"), |i| i.label = "Wi-Fi".into()).await.unwrap();
         assert!(!on_bus::<ItemObj>(&d, &mail).await, "no walk");
         // Its own change does add it: the client is told about an object that is there.
-        d.update_item("mail", |i| i.label = "Mail".into()).await.unwrap();
+        d.update_item("mail", (git, "change"), |i| i.label = "Mail".into()).await.unwrap();
         assert!(on_bus::<ItemObj>(&d, &mail).await);
     }
 

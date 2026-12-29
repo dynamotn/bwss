@@ -769,7 +769,9 @@ impl Daemon {
     // --- access control -------------------------------------------------------------
 
     /// Checks that `caller` may use the item, asking the user when needed.
-    pub async fn authorize(self: &Arc<Self>, caller: &str, item_id: &str, action: &str) -> SResult<()> {
+    /// Returns whether it was the user who allowed this very request, rather
+    /// than a line in the item.
+    pub async fn authorize(self: &Arc<Self>, caller: &str, item_id: &str, action: &str) -> SResult<bool> {
         let (mut decision, mut label) = self.decision(caller, item_id).await?;
         let _gate = match decision {
             Decision::Allow | Decision::Deny => None,
@@ -782,7 +784,7 @@ impl Daemon {
         };
         let denied = || SecretError::AccessDenied(format!("{caller} was denied access to \"{label}\""));
         match decision {
-            Decision::Allow => Ok(()),
+            Decision::Allow => Ok(false),
             Decision::Deny => Err(denied()),
             Decision::ConfirmLine => match self.ask(&confirm_line_text(caller, action, &label), false).await {
                 // Only the user's own answer is remembered; a prompt that
@@ -794,7 +796,7 @@ impl Daemon {
                 }
                 Some(Confirm::Once | Confirm::Always) => {
                     self.remember(item_id, caller, Mark::Confirmed).await;
-                    Ok(())
+                    Ok(true)
                 }
             },
             Decision::Ask { always } => {
@@ -803,20 +805,53 @@ impl Daemon {
                     None | Some(Confirm::Deny) => Err(denied()),
                     Some(Confirm::Always) if always => {
                         self.grant(caller, item_id).await;
-                        Ok(())
+                        Ok(true)
                     }
-                    Some(Confirm::Once | Confirm::Always) => Ok(()),
+                    Some(Confirm::Once | Confirm::Always) => Ok(true),
                 }
+            }
+        }
+    }
+
+    /// Takes `gate` once `caller` may `action` every item that `find` names.
+    /// That is settled under the gate, as a line that allowed it can be revoked
+    /// while the caller waits: each item needs a line that counts now, or the
+    /// user's own yes to this request, which is kept in `agreed`. The user is
+    /// asked with the gate released, then everything is looked up again.
+    /// It ends: another pass takes a new yes from the user, or a line that was
+    /// restored and revoked again since the last one.
+    async fn permit<'g>(
+        self: &Arc<Self>,
+        gate: &'g Mutex<()>,
+        (caller, action): (&str, &str),
+        find: impl Fn(&Keyring) -> SResult<Vec<String>>,
+        agreed: &mut BTreeSet<String>,
+    ) -> SResult<(MutexGuard<'g, ()>, Vec<String>)> {
+        loop {
+            let held = gate.lock().await;
+            let ids = find(&*self.keyring.lock().await)?;
+            let mut open = None;
+            for id in ids.iter().filter(|id| !agreed.contains(*id)) {
+                if self.decision(caller, id).await?.0 != Decision::Allow {
+                    open = Some(id.clone());
+                    break;
+                }
+            }
+            let Some(id) = open else { return Ok((held, ids)) };
+            drop(held);
+            if self.authorize(caller, &id, action).await? {
+                agreed.insert(id);
             }
         }
     }
 
     /// Stores `item` in the backend (a session item stays in memory) and gives
     /// the write gate back with the item to keep, which is the backend's: the
-    /// next change of an item kept as sent would undo what was merged in. When the write raises a history question
-    /// (ADR 0016), the gate is released, the user's answer is added to
-    /// `answers`, and `None` tells the caller to start over from the keyring as
-    /// it is then; the last answer goes along with that write.
+    /// next change of an item kept as sent would undo what was merged in. When
+    /// the write raises a history question (ADR 0016), the gate is released,
+    /// the user's answer is added to `answers`, and `None` tells the caller to
+    /// start over from the keyring as it is then; the last answer goes along
+    /// with that write.
     async fn store<'g>(
         self: &Arc<Self>,
         gate: MutexGuard<'g, ()>,
@@ -976,7 +1011,7 @@ impl Daemon {
 
     /// "Always allow": adds `caller` to the item's ACL, which syncs, and
     /// records that this device granted it.
-    async fn grant(self: &Arc<Self>, caller: &str, item_id: &str) {
+    pub async fn grant(self: &Arc<Self>, caller: &str, item_id: &str) {
         let mut answers = Vec::new();
         loop {
             let gate = self.write_gate.lock().await;
@@ -1016,9 +1051,8 @@ impl Daemon {
         Ok((plain, ct))
     }
 
-    /// The item a `CreateItem` with `replace` updates, if there is one.
-    async fn replaced(&self, collection: &str, new: &NewItem) -> SResult<Option<ItemData>> {
-        let k = self.keyring.lock().await;
+    /// The id of the item a `CreateItem` with `replace` updates, if there is one.
+    fn replaced(k: &Keyring, collection: &str, new: &NewItem) -> SResult<Option<String>> {
         if k.collection(collection).is_none() {
             return Err(SecretError::NoSuchObject(format!("no collection {collection}")));
         }
@@ -1040,12 +1074,11 @@ impl Daemon {
         if !held.is_empty() {
             return Err(SecretError::Failed("the item cannot be read now; try again later".into()));
         }
-        let mut found = unlocked.iter().filter_map(|(_, found)| k.item(found));
-        Ok(found
-            .find(|i| {
+        Ok(unlocked.into_iter().map(|(_, id)| id).find(|found| {
+            k.item(found).is_some_and(|i| {
                 own_attributes(&i.attributes) == wanted && id.is_none_or(|v| i.attributes.get("bwss:id") == Some(v))
             })
-            .cloned())
+        }))
     }
 
     /// A new item in `collection` as `new` describes it, created by `caller`.
@@ -1083,24 +1116,21 @@ impl Daemon {
         new: NewItem,
         caller: &str,
     ) -> SResult<OwnedObjectPath> {
-        // The item the caller may replace, and the answers about its history.
-        let mut allowed: Option<String> = None;
+        let find = |k: &Keyring| Ok(Self::replaced(k, collection, &new)?.into_iter().collect());
+        let mut agreed = BTreeSet::new();
+        // The item found last, and the answers about its history.
+        let mut last = Vec::new();
         let mut answers = Vec::new();
         let (id, is_new) = loop {
-            let gate = self.write_gate.lock().await;
-            let existing = self.replaced(collection, &new).await?;
-            let found = existing.as_ref().map(|i| i.id.clone());
-            if found != allowed {
-                // Both were given for one item: another one needs its own, asked
-                // with the gate released, and is then looked up again.
+            let (gate, found) = self.permit(&self.write_gate, (caller, "replace"), find, &mut agreed).await?;
+            if found != last {
                 answers.clear();
-                allowed = found;
-                if let Some(id) = &allowed {
-                    drop(gate);
-                    self.authorize(caller, id, "replace").await?;
-                    continue;
-                }
             }
+            let existing = match found.first() {
+                Some(id) => Some(self.unlocked_item(id).await?),
+                None => None,
+            };
+            last = found;
             let is_new = existing.is_none();
             let item = match existing {
                 Some(mut item) => {
@@ -1131,12 +1161,20 @@ impl Daemon {
         Ok(path)
     }
 
-    /// Changes an item with `f`, which runs again on the item as it is then
-    /// when the user had to be asked about the write.
-    pub async fn update_item(self: &Arc<Self>, id: &str, f: impl Fn(&mut ItemData)) -> SResult<()> {
+    /// Changes an item for `caller`, whose request the user knows as `action`,
+    /// with `f`, which runs again on the item as it is then when the user had
+    /// to be asked about the write.
+    pub async fn update_item(
+        self: &Arc<Self>,
+        id: &str,
+        (caller, action): (&str, &str),
+        f: impl Fn(&mut ItemData),
+    ) -> SResult<()> {
+        let mut agreed = BTreeSet::new();
         let mut answers = Vec::new();
         let changed = loop {
-            let gate = self.write_gate.lock().await;
+            let one = |_: &Keyring| Ok(vec![id.to_owned()]);
+            let (gate, _) = self.permit(&self.write_gate, (caller, action), one, &mut agreed).await?;
             let mut item = self.unlocked_item(id).await?;
             f(&mut item);
             item.modified = now();
@@ -1158,8 +1196,9 @@ impl Daemon {
         k.item(id).cloned().ok_or_else(|| SecretError::IsLocked("the item is locked".into()))
     }
 
-    pub async fn delete_item(self: &Arc<Self>, id: &str) -> SResult<()> {
-        let mut gate = self.write_gate.lock().await;
+    pub async fn delete_item(self: &Arc<Self>, id: &str, caller: &str) -> SResult<()> {
+        let one = |_: &Keyring| Ok(vec![id.to_owned()]);
+        let (mut gate, _) = self.permit(&self.write_gate, (caller, "delete"), one, &mut BTreeSet::new()).await?;
         let item = self.unlocked_item(id).await?;
         if item.collection != SESSION_COLLECTION {
             let deleted = self.backend.delete_item(&item).await;
@@ -1185,17 +1224,19 @@ impl Daemon {
         Ok(op(&collection_path(&id)))
     }
 
-    /// Deletes a collection and the items in `authorized`, the ones the
-    /// caller was allowed to delete.
-    pub async fn delete_collection(self: &Arc<Self>, id: &str, authorized: &[String]) -> SResult<()> {
+    /// Deletes a collection and its items: `caller` needs the permission it
+    /// would need to delete each one of them.
+    pub async fn delete_collection(self: &Arc<Self>, id: &str, caller: &str) -> SResult<()> {
         if id == LOGIN_COLLECTION || id == SESSION_COLLECTION {
             return Err(SecretError::NotSupported("built-in collections cannot be deleted".into()));
         }
         if !self.keyring.lock().await.is_unlocked() {
             return Err(SecretError::IsLocked("the keyring is locked".into()));
         }
-        let gate = self.write_gate.lock().await;
-        let deleted = self.backend.delete_collection(id, authorized).await;
+        let items = |k: &Keyring| Ok(k.items_in(id));
+        // Only these may go: the backend refuses when it knows of others.
+        let (gate, authorized) = self.permit(&self.write_gate, (caller, "delete"), items, &mut BTreeSet::new()).await?;
+        let deleted = self.backend.delete_collection(id, &authorized).await;
         let (gate, ()) = self.written(gate, deleted).await?;
         let gone = self.keyring.lock().await.remove_collection(id);
         drop(gate);
@@ -1526,6 +1567,7 @@ mod tests {
         (d, backend)
     }
 
+    /// An item in the login collection that git may use.
     fn stored_item(id: &str) -> ItemData {
         ItemData {
             id: id.into(),
@@ -1536,7 +1578,7 @@ mod tests {
             content_type: "text/plain".into(),
             created: 1,
             modified: 1,
-            acl: vec![],
+            acl: vec![GIT.into()],
         }
     }
 
@@ -1937,26 +1979,26 @@ mod tests {
             ))
         }
 
-        /// A pinentry whose first CONFIRM waits for the test: it writes to the
-        /// FIFO `$0.entered` (returned by `entered`) and then answers once the
-        /// test writes to the FIFO `$0.release` (see `release`). Every CONFIRM
+        /// A pinentry whose first CONFIRM waits for the test: it makes the file
+        /// `$0.entered` (see `entered`) and then answers once the test
+        /// writes to the FIFO `$0.release` (see `release`). Every CONFIRM
         /// is answered OK.
         fn with_gated_confirm() -> Self {
             let pin = Self::with_body(
                 "echo OK\ngated=1\nwhile IFS= read -r l; do\n  case \"$l\" in\n    CONFIRM*)\n      if [ -n \"$gated\" ]; then gated=; echo in > \"$0.entered\"; read -r go < \"$0.release\"; fi\n      echo OK ;;\n    BYE*) echo OK; exit 0 ;;\n    *) echo OK ;;\n  esac\ndone\n",
             );
-            for fifo in ["pinentry.entered", "pinentry.release"] {
-                let made = std::process::Command::new("mkfifo").arg(pin.dir.path().join(fifo)).status().unwrap();
-                assert!(made.success());
-            }
+            let fifo = pin.dir.path().join("pinentry.release");
+            assert!(std::process::Command::new("mkfifo").arg(fifo).status().unwrap().success());
             pin
         }
 
-        /// Waits until the gated pinentry shows its first CONFIRM.
+        /// Waits until the gated pinentry shows its first CONFIRM. It polls, as
+        /// a thread blocked on a FIFO would hang a test whose prompt never comes.
         async fn entered(&self) {
-            let fifo = self.dir.path().join("pinentry.entered");
-            let got = tokio::task::spawn_blocking(move || std::fs::read_to_string(fifo)).await.unwrap().unwrap();
-            assert_eq!(got, "in\n");
+            let marker = self.dir.path().join("pinentry.entered");
+            while std::fs::remove_file(&marker).is_err() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         }
 
         /// Lets the gated pinentry answer its first CONFIRM.
@@ -2023,13 +2065,20 @@ mod tests {
         (d, backend)
     }
 
+    /// `synced_daemon_and_backend` with a confirmed line for git.
+    async fn daemon_that_knows_git(prompter: Prompter, state: &std::path::Path) -> (Arc<Daemon>, Arc<TestBackend>) {
+        let (d, backend) = synced_daemon_and_backend(&[GIT], prompter, state).await;
+        d.remember("x", GIT, Mark::Confirmed).await;
+        (d, backend)
+    }
+
     #[tokio::test]
     async fn a_live_write_back_asks_through_pinentry() {
         let state = tempfile::tempdir().unwrap();
         let pin = ScriptedPinentry::new(true);
-        let (d, backend) = synced_daemon_and_backend(&[], pin.prompter(), state.path()).await;
+        let (d, backend) = daemon_that_knows_git(pin.prompter(), state.path()).await;
         *backend.asks.lock().unwrap() = Some(HistoryQuestion::EvictsForeign);
-        d.update_item("x", |i| i.secret = Zeroizing::new(b"new".to_vec())).await.unwrap();
+        d.update_item("x", (GIT, "change"), |i| i.secret = Zeroizing::new(b"new".to_vec())).await.unwrap();
         let answered = backend.answered.lock().unwrap().clone();
         assert_eq!(answered, [(HistoryQuestion::EvictsForeign, HistoryAnswer::WriteToLogin)]);
         assert_eq!(&*d.keyring.lock().await.item("x").unwrap().secret, b"new");
@@ -2044,9 +2093,10 @@ mod tests {
         // Cancel: nothing is written, and the app is told.
         let pin = ScriptedPinentry::new(false);
         let state = tempfile::tempdir().unwrap();
-        let (d, backend) = synced_daemon_and_backend(&[], pin.prompter(), state.path()).await;
+        let (d, backend) = daemon_that_knows_git(pin.prompter(), state.path()).await;
         *backend.asks.lock().unwrap() = Some(HistoryQuestion::FirstWriteBack);
-        let err = d.update_item("x", |i| i.secret = Zeroizing::new(b"new".to_vec())).await.unwrap_err();
+        let err =
+            d.update_item("x", (GIT, "change"), |i| i.secret = Zeroizing::new(b"new".to_vec())).await.unwrap_err();
         assert!(err.to_string().contains("cancelled: nothing was written"), "{err}");
         assert!(backend.answered.lock().unwrap().is_empty());
         assert_eq!(&*d.keyring.lock().await.item("x").unwrap().secret, b"s");
@@ -2056,18 +2106,20 @@ mod tests {
         // A prompt that cannot be put writes nothing either.
         let state = tempfile::tempdir().unwrap();
         let none = Prompter::new("/nonexistent/bwss-pinentry", Duration::from_secs(1));
-        let (d, backend) = synced_daemon_and_backend(&[], none, state.path()).await;
+        let (d, backend) = daemon_that_knows_git(none, state.path()).await;
         *backend.asks.lock().unwrap() = Some(HistoryQuestion::FirstWriteBack);
-        let err = d.update_item("x", |i| i.secret = Zeroizing::new(b"new".to_vec())).await.unwrap_err();
+        let err =
+            d.update_item("x", (GIT, "change"), |i| i.secret = Zeroizing::new(b"new".to_vec())).await.unwrap_err();
         assert!(err.to_string().contains("could not be asked"), "{err}");
 
         // A write that keeps meeting questions is given up after two answers.
         let pin = ScriptedPinentry::new(true);
         let state = tempfile::tempdir().unwrap();
-        let (d, backend) = synced_daemon_and_backend(&[], pin.prompter(), state.path()).await;
+        let (d, backend) = daemon_that_knows_git(pin.prompter(), state.path()).await;
         *backend.asks.lock().unwrap() = Some(HistoryQuestion::FirstWriteBack);
         backend.asks_again.store(true, Ordering::Relaxed);
-        let err = d.update_item("x", |i| i.secret = Zeroizing::new(b"new".to_vec())).await.unwrap_err();
+        let err =
+            d.update_item("x", (GIT, "change"), |i| i.secret = Zeroizing::new(b"new".to_vec())).await.unwrap_err();
         assert!(err.to_string().contains("keeps changing elsewhere"), "{err}");
         assert_eq!(backend.answered.lock().unwrap().len(), 2, "each answer was sent");
         assert_eq!(pin.confirms(), 2);
@@ -2267,11 +2319,11 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let pin = ScriptedPinentry::new(true);
         let d = synced_daemon(&[], pin.prompter(), state.path()).await;
-        d.authorize(GIT, "x", "read").await.unwrap();
+        assert!(d.authorize(GIT, "x", "read").await.unwrap(), "the user said yes");
         assert_eq!(pin.confirms(), 2, "allow, then remember");
         assert!(pin.log().iter().any(|l| l == "SETOK Always allow"));
         assert_eq!(d.keyring.lock().await.item("x").unwrap().acl, [GIT]);
-        d.authorize(GIT, "x", "read").await.unwrap();
+        assert!(!d.authorize(GIT, "x", "read").await.unwrap(), "the line did");
         assert_eq!(pin.confirms(), 2, "granted on this device: no question");
     }
 
@@ -2331,7 +2383,7 @@ mod tests {
     /// Renames an item through `update_item`, always with the same closure.
     async fn rename(d: &Arc<Daemon>, id: &str, label: &str) -> SResult<()> {
         let label = label.to_owned();
-        d.update_item(id, move |i| i.label.clone_from(&label)).await
+        d.update_item(id, (GIT, "change"), move |i| i.label.clone_from(&label)).await
     }
 
     /// An unlocked daemon over `backend` (memory, no ACL lines from elsewhere).
@@ -2506,7 +2558,7 @@ mod tests {
         // A lock keeps it; a delete drops it.
         d.lock().await;
         assert!(d.keyring.lock().await.item(&id).is_some());
-        d.delete_item(&id).await.unwrap();
+        d.delete_item(&id, GIT).await.unwrap();
         assert!(d.keyring.lock().await.item(&id).is_none());
     }
 
@@ -2519,12 +2571,12 @@ mod tests {
         rename(&d, &id, "renamed").await.unwrap();
         assert_eq!(stored(&backend, &id).await.unwrap().label, "renamed");
         assert_eq!(d.keyring.lock().await.item(&id).unwrap().label, "renamed");
-        d.delete_item(&id).await.unwrap();
+        d.delete_item(&id, GIT).await.unwrap();
         assert_eq!(backend.describe().await, "memory backend, 0 item(s)");
         assert!(d.keyring.lock().await.item(&id).is_none());
         // Gone (or locked) items cannot be changed or deleted.
         assert_eq!(err(rename(&d, &id, "again").await), r#"IsLocked("the item is locked")"#);
-        assert_eq!(err(d.delete_item(&id).await), r#"IsLocked("the item is locked")"#);
+        assert_eq!(err(d.delete_item(&id, GIT).await), r#"IsLocked("the item is locked")"#);
     }
 
     #[tokio::test]
@@ -2537,21 +2589,24 @@ mod tests {
         let item = d.create_item("work", new_item("vpn", false), GIT).await.unwrap();
         let id = parse_path(item.as_str()).unwrap().1.unwrap();
         for built_in in [LOGIN_COLLECTION, SESSION_COLLECTION] {
-            let refused = d.delete_collection(built_in, &[]).await;
+            let refused = d.delete_collection(built_in, GIT).await;
             assert_eq!(err(refused), r#"NotSupported("built-in collections cannot be deleted")"#);
         }
-        // An item the caller was not allowed to delete keeps the collection.
-        let changed = d.delete_collection("work", &[]).await;
+        // An item only the backend knows of was not authorized: it keeps the collection.
+        let unknown = ItemData { collection: "work".into(), ..stored_item("unknown") };
+        backend.inner.put_item(&unknown).await.unwrap();
+        let changed = d.delete_collection("work", GIT).await;
         assert_eq!(err(changed), r#"Failed("the collection changed meanwhile; try again")"#);
         assert!(d.keyring.lock().await.collection("work").is_some());
-        d.delete_collection("work", std::slice::from_ref(&id)).await.unwrap();
+        backend.inner.delete_item(&unknown).await.unwrap();
+        d.delete_collection("work", GIT).await.unwrap();
         let k = d.keyring.lock().await;
         assert!(k.collection("work").is_none() && k.item(&id).is_none());
         drop(k);
         assert_eq!(backend.describe().await, "memory backend, 0 item(s)");
         d.lock().await;
         assert_eq!(err(d.create_collection("Home").await), r#"IsLocked("the keyring is locked")"#);
-        assert_eq!(err(d.delete_collection("home", &[]).await), r#"IsLocked("the keyring is locked")"#);
+        assert_eq!(err(d.delete_collection("home", GIT).await), r#"IsLocked("the keyring is locked")"#);
     }
 
     #[tokio::test]
@@ -2559,7 +2614,7 @@ mod tests {
         let pin = ScriptedPinentry::with_gated_confirm();
         let backend = Arc::new(TestBackend::new(false, false));
         backend.inner.unlock("pw").await.unwrap();
-        backend.inner.put_item(&stored_item("x")).await.unwrap();
+        backend.inner.put_item(&ItemData { acl: vec![], ..stored_item("x") }).await.unwrap();
         let d = daemon_over(&backend, pin.prompter(), Config::default()).await;
         // git is not listed in the item, so replacing it asks first.
         let replace = tokio::spawn({
@@ -2588,7 +2643,7 @@ mod tests {
 
     async fn set_secret(d: Arc<Daemon>, id: &'static str, secret: &'static [u8]) -> SResult<()> {
         let secret = Zeroizing::new(secret.to_vec());
-        d.update_item(id, move |i| i.secret.clone_from(&secret)).await
+        d.update_item(id, (GIT, "change"), move |i| i.secret.clone_from(&secret)).await
     }
 
     #[tokio::test]
@@ -2598,7 +2653,7 @@ mod tests {
         backend.entered.notified().await;
         let granting = tokio::spawn({
             let d = d.clone();
-            async move { d.grant(GIT, "x").await }
+            async move { d.grant("/usr/bin/other", "x").await }
         });
         settle().await;
         backend.release.notify_one();
@@ -2608,7 +2663,7 @@ mod tests {
         granting.await.unwrap();
         for item in [stored(&backend, "x").await.unwrap(), d.keyring.lock().await.item("x").cloned().unwrap()] {
             assert_eq!(&*item.secret, b"new", "the grant did not put the old secret back");
-            assert_eq!(item.acl, [GIT]);
+            assert_eq!(item.acl, [GIT, "/usr/bin/other"]);
         }
     }
 
@@ -2653,26 +2708,27 @@ mod tests {
         assert_eq!(backend.describe().await, "memory backend, 1 item(s)");
     }
 
-    /// A daemon holding item "x", whose first access prompt waits for the test.
-    async fn daemon_with_a_gated_prompt() -> (Arc<Daemon>, Arc<TestBackend>, ScriptedPinentry) {
+    /// A daemon holding item "x", which `listed` may use, whose first prompt
+    /// waits for the test.
+    async fn daemon_with_a_gated_prompt(listed: &str) -> (Arc<Daemon>, Arc<TestBackend>, ScriptedPinentry) {
         let pin = ScriptedPinentry::with_gated_confirm();
         let backend = Arc::new(TestBackend::new(false, false));
         backend.inner.unlock("pw").await.unwrap();
-        backend.inner.put_item(&stored_item("x")).await.unwrap();
+        backend.inner.put_item(&ItemData { acl: vec![listed.into()], ..stored_item("x") }).await.unwrap();
         let d = daemon_over(&backend, pin.prompter(), Config::default()).await;
         (d, backend, pin)
     }
 
     #[tokio::test]
     async fn an_access_prompt_holds_up_no_other_write() {
-        let (d, backend, pin) = daemon_with_a_gated_prompt().await;
+        let (d, backend, pin) = daemon_with_a_gated_prompt("/usr/bin/other").await;
         let replacing = tokio::spawn({
             let d = d.clone();
             async move { d.create_item(LOGIN_COLLECTION, new_item("replaced", true), GIT).await }
         });
         pin.entered().await;
         // The item it asks about goes meanwhile: there is nothing left to replace.
-        in_time(d.delete_item("x")).await.unwrap();
+        in_time(d.delete_item("x", "/usr/bin/other")).await.unwrap();
         pin.release().await;
         let path = replacing.await.unwrap().unwrap();
         assert_ne!(path.as_str(), item_path(LOGIN_COLLECTION, "x"));
@@ -2681,7 +2737,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_history_question_holds_up_no_other_write_and_keeps_it() {
-        let (d, backend, pin) = daemon_with_a_gated_prompt().await;
+        let (d, backend, pin) = daemon_with_a_gated_prompt(GIT).await;
         *backend.asks.lock().unwrap() = Some(HistoryQuestion::EvictsForeign);
         let setting = tokio::spawn(set_secret(d.clone(), "x", b"new"));
         pin.entered().await;
@@ -2696,9 +2752,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_history_answer_counts_for_the_item_it_was_asked_about_only() {
-        let (d, backend, pin) = daemon_with_a_gated_prompt().await;
-        let git = |i: &mut ItemData| i.acl = vec![GIT.to_owned()];
-        d.update_item("x", git).await.unwrap();
+        let (d, backend, pin) = daemon_with_a_gated_prompt(GIT).await;
         *backend.asks.lock().unwrap() = Some(HistoryQuestion::EvictsForeign);
         let replacing = tokio::spawn({
             let d = d.clone();
@@ -2706,9 +2760,8 @@ mod tests {
         });
         pin.entered().await;
         // Another item takes the place of the one the user is asked about.
-        d.delete_item("x").await.unwrap();
-        let mut other = stored_item("y");
-        git(&mut other);
+        d.delete_item("x", GIT).await.unwrap();
+        let other = stored_item("y");
         backend.inner.put_item(&other).await.unwrap();
         d.keyring.lock().await.upsert(other);
         *backend.asks.lock().unwrap() = None;
@@ -2717,6 +2770,52 @@ mod tests {
         assert_eq!(path.as_str(), item_path(LOGIN_COLLECTION, "y"));
         assert_eq!(stored(&backend, "y").await.unwrap().label, "replaced");
         assert!(backend.answered.lock().unwrap().is_empty(), "written without the answer about x");
+    }
+
+    #[tokio::test]
+    async fn a_yes_for_this_time_counts_for_the_whole_request_and_no_longer() {
+        // Allow, "Only this time", and yes to the history question; the next request is refused.
+        let pin = ScriptedPinentry::with_body(
+            "echo OK\nwhile IFS= read -r l; do\n  case \"$l\" in\n    CONFIRM*)\n      echo CONFIRM >> \"$0.log\"\n      case $(wc -l < \"$0.log\") in\n        *1|*3) echo OK ;;\n        *) echo 'ERR 83886179 Operation cancelled' ;;\n      esac ;;\n    BYE*) echo OK; exit 0 ;;\n    *) echo OK ;;\n  esac\ndone\n",
+        );
+        let state = tempfile::tempdir().unwrap();
+        let (d, backend) = synced_daemon_and_backend(&[], pin.prompter(), state.path()).await;
+        *backend.asks.lock().unwrap() = Some(HistoryQuestion::EvictsForeign);
+        set_secret(d.clone(), "x", b"new").await.unwrap();
+        assert_eq!(pin.confirms(), 3, "the access is not asked about again after the history question");
+        assert_eq!(&*stored(&backend, "x").await.unwrap().secret, b"new");
+        assert!(stored(&backend, "x").await.unwrap().acl.is_empty());
+        assert!(matches!(d.delete_item("x", GIT).await, Err(SecretError::AccessDenied(_))));
+        assert_eq!(pin.confirms(), 4);
+        assert!(stored(&backend, "x").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_line_revoked_during_a_history_question_no_longer_allows_the_write() {
+        let (d, backend, pin) = daemon_with_a_gated_prompt(GIT).await;
+        *backend.asks.lock().unwrap() = Some(HistoryQuestion::EvictsForeign);
+        let setting = tokio::spawn(set_secret(d.clone(), "x", b"new"));
+        pin.entered().await;
+        d.keyring.lock().await.upsert(ItemData { acl: vec![], ..stored_item("x") });
+        *backend.asks.lock().unwrap() = None;
+        pin.release().await;
+        // A second prompt: the access itself, answered yes down to "Always allow".
+        in_time(pin.entered()).await;
+        pin.release().await;
+        setting.await.unwrap().unwrap();
+        assert_eq!(d.keyring.lock().await.item("x").unwrap().acl, [GIT]);
+    }
+
+    #[tokio::test]
+    async fn a_collection_goes_only_when_every_item_in_it_may() {
+        let backend = Arc::new(TestBackend::new(false, false));
+        let d = daemon_over(&backend, Prompter::new("false", Duration::from_secs(1)), Config::default()).await;
+        d.create_collection("Work").await.unwrap();
+        d.create_item("work", new_item("mine", false), GIT).await.unwrap();
+        d.create_item("work", new_item("theirs", false), "/usr/bin/other").await.unwrap();
+        assert!(matches!(d.delete_collection("work", GIT).await, Err(SecretError::AccessDenied(_))));
+        assert_eq!(backend.describe().await, "memory backend, 2 item(s)");
+        assert!(d.keyring.lock().await.collection("work").is_some());
     }
 
     #[tokio::test]
@@ -2734,7 +2833,7 @@ mod tests {
     async fn a_refresh_never_brings_back_what_a_write_replaced_meanwhile() {
         let state = tempfile::tempdir().unwrap();
         let none = Prompter::new("false", Duration::from_secs(1));
-        let (d, backend) = synced_daemon_and_backend(&[], none, state.path()).await;
+        let (d, backend) = daemon_that_knows_git(none, state.path()).await;
         backend.gated_refreshes.store(true, Ordering::Relaxed);
         let refreshing = tokio::spawn({
             let d = d.clone();
@@ -2790,9 +2889,9 @@ mod tests {
                 let d = d.clone();
                 async move {
                     if whole_collection {
-                        d.delete_collection("work", &["x".to_owned()]).await
+                        d.delete_collection("work", GIT).await
                     } else {
-                        d.delete_item("x").await
+                        d.delete_item("x", GIT).await
                     }
                 }
             });
