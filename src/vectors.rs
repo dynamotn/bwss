@@ -859,14 +859,15 @@ fn sync_scenarios() {
     run_kind("sync");
 }
 
-/// Every kind of scenario is run: one of a new kind fails here until bwss
-/// runs it.
+/// Every kind of scenario is run, or known not to concern bwss: `open` and
+/// `folders` test the core's whole-vault reads for the dybw CLI, which bwss
+/// never calls. One of another kind fails here until bwss runs it.
 #[test]
-fn only_read_write_and_sync_scenarios() {
+fn only_known_kinds_of_scenarios() {
     let others: Vec<String> = scenarios(&vectors_dir())
         .into_iter()
         .map(|(id, _)| id)
-        .filter(|id| !["read/", "write/", "sync/"].iter().any(|k| id.starts_with(k)))
+        .filter(|id| !["read/", "write/", "sync/", "open/", "folders/"].iter().any(|k| id.starts_with(k)))
         .collect();
     assert!(others.is_empty(), "bwss vectors of an unrun kind: {others:?}");
 }
