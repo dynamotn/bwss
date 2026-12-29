@@ -4,6 +4,8 @@ use zeroize::Zeroizing;
 
 pub struct HttpPort {
     client: reqwest::Client,
+    /// The most a whole `/sync` may take.
+    sync_total: Duration,
 }
 
 impl HttpPort {
@@ -11,13 +13,13 @@ impl HttpPort {
         Self::with_limits(Duration::from_secs(30), Duration::from_secs(300))
     }
 
-    /// `idle` bounds the wait for the response's headers and then each gap
-    /// between two reads of its body, so a large `/sync` on a slow link is not
-    /// cut off while it moves; `total` bounds the whole request, so a server
-    /// that trickles bytes cannot hold a call forever.
-    fn with_limits(idle: Duration, total: Duration) -> Result<Self, PortError> {
+    /// `total` bounds a whole request, as a write in flight outlives a lock with
+    /// the secret it carries. Only `/sync`, whose body can be large, may take
+    /// `sync_total`; there `total` bounds the wait for the headers and then each
+    /// gap between two reads of the body.
+    fn with_limits(total: Duration, sync_total: Duration) -> Result<Self, PortError> {
         let client = reqwest::Client::builder()
-            .read_timeout(idle)
+            .read_timeout(total)
             .timeout(total)
             .connect_timeout(Duration::from_secs(10))
             // A redirect could carry the API key to another host.
@@ -25,12 +27,17 @@ impl HttpPort {
             .user_agent(concat!("bwss/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| PortError(format!("http client: {e}")))?;
-        Ok(HttpPort { client })
+        Ok(HttpPort { client, sync_total })
     }
 }
 
 fn net(e: reqwest::Error) -> PortError {
     PortError(format!("network: {}", e.without_url()))
+}
+
+fn is_sync(req: &HttpRequest) -> bool {
+    let path = req.url.split_once('?').map_or(req.url.as_str(), |(path, _)| path);
+    matches!(req.method, Method::Get) && path.ends_with("/sync")
 }
 
 /// `body` itself, not a copy of it: a login's holds the client secret, and is
@@ -54,6 +61,9 @@ impl Http for HttpPort {
             },
             &req.url,
         );
+        if is_sync(&req) {
+            r = r.timeout(self.sync_total);
+        }
         for (k, v) in &req.headers {
             r = r.header(k, v);
         }
@@ -118,7 +128,7 @@ mod tests {
         gap: Duration,
     ) -> (String, tokio::task::JoinHandle<tokio::net::TcpStream>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/x", listener.local_addr().unwrap());
+        let url = format!("http://{}/api/sync?excludeDomains=true", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
             let (mut s, _) = listener.accept().await.unwrap();
             for part in parts {
@@ -150,14 +160,27 @@ mod tests {
 
     #[tokio::test]
     async fn a_trickling_body_ends_at_the_total_limit() {
-        let (idle, total) = (Duration::from_secs(10), Duration::from_secs(1));
-        let http = HttpPort::with_limits(idle, total).unwrap();
-        // Four seconds of body, a byte every 100 ms: the idle limit never ends it.
-        let mut parts = vec![&b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n"[..]];
-        parts.extend([&b"x"[..]; 40]);
-        let (url, _open) = serve_slowly(parts, total / 10).await;
-        let e = http.send(get(url, 40)).await.err().unwrap();
-        assert!(e.0.starts_with("network: "), "{e}");
+        let second = Duration::from_secs(1);
+        // Two seconds of body, never one without a byte: only a pull may take that long.
+        let trickle = || {
+            let mut parts = vec![&b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n"[..]];
+            parts.extend([&b"x"[..]; 20]);
+            serve_slowly(parts, second / 10)
+        };
+        let http = HttpPort::with_limits(second, second * 60).unwrap();
+        let (sync, _open) = trickle().await;
+        assert_eq!(http.send(get(sync, 20)).await.unwrap().body.len(), 20);
+        let (sync, _open) = trickle().await;
+        let other = sync.replace("/sync?", "/accounts/revision-date?at=/sync&");
+        let post = HttpRequest { method: Method::Post, ..get(trickle().await.0, 20) };
+        for req in [get(other, 20), post] {
+            let e = http.send(req).await.err().unwrap();
+            assert!(e.0.starts_with("network: "), "{e}");
+        }
+        // Nor does a pull go on forever.
+        let http = HttpPort::with_limits(second, second).unwrap();
+        let (sync, _open) = trickle().await;
+        assert!(http.send(get(sync, 20)).await.is_err());
     }
 
     fn get(url: String, max_body: usize) -> HttpRequest {

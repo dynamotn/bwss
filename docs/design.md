@@ -853,7 +853,8 @@ the raw handshake, logs at info and above only, whatever `BWSS_LOG` says.
    stays queued. When the flush sent anything, the vault is read again.
 2. `GET /accounts/revision-date`. If it equals the cached one, stop here.
    *(builder's call, revisable: this saves a full `/sync` on most ticks.)*
-3. `GET /sync`, replace the cache, re-apply ops still queued.
+3. `GET /sync` (up to 300 s while data keeps coming, any other request 30 s in
+   all: a write in flight outlives a lock), replace the cache, re-apply ops still queued.
 4. Rescan, only changed ciphers (§8.1), and diff the marked set by `id`:
    - new id: `ItemCreated` (this includes an item the user just marked);
    - id gone: `ItemDeleted` (unmarked, trashed or deleted elsewhere), but
