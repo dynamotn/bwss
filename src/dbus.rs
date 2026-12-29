@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 use crate::backend::runner::own_attributes;
 use crate::daemon::{
     Daemon, NewItem, OpenSession, PROMPTS_PER_OWNER, PromptEntry, PromptSlot, SERVICE_PATH, SResult, SecretError,
-    WireSecret, change_tree, collection_path, emitter, item_path, no_prompt, op, parse_path, prompt_slot,
+    WireSecret, collection_path, emitter, item_path, no_prompt, op, parse_path, prompt_slot,
 };
 use crate::fields::PREFIX;
 use crate::model::{Attributes, LOGIN_COLLECTION, SESSION_COLLECTION};
@@ -234,7 +234,7 @@ async fn open_tracked_session(
     }
     let server = daemon.conn().object_server();
     for p in dropped {
-        let _ = change_tree(|| server.remove::<SessionObj, _>(p.as_str())).await;
+        let _ = daemon.change_tree(|| server.remove::<SessionObj, _>(p.as_str())).await;
     }
     #[cfg(test)]
     daemon.before_adding().await;
@@ -242,10 +242,10 @@ async fn open_tracked_session(
     // that was evicted or dropped with its client while the object was being
     // added, which is no longer tracked and so must not stay on the bus.
     let session = || SessionObj { daemon: daemon.clone(), path: path.clone() };
-    let added = change_tree(|| server.at(path.as_str(), session())).await;
+    let added = daemon.change_tree(|| server.at(path.as_str(), session())).await;
     if added.is_err() || !lock(&daemon.sessions).contains_key(&path) {
         lock(&daemon.sessions).remove(&path);
-        let _ = change_tree(|| server.remove::<SessionObj, _>(path.as_str())).await;
+        let _ = daemon.change_tree(|| server.remove::<SessionObj, _>(path.as_str())).await;
         let closed = SecretError::Failed("the session was closed while opening".into());
         return Err(added.err().map_or(closed, SecretError::ZBus));
     }
@@ -474,7 +474,7 @@ impl SessionObj {
             }
             sessions.remove(&self.path);
         }
-        change_tree(|| server.remove::<SessionObj, _>(self.path.as_str())).await?;
+        self.daemon.change_tree(|| server.remove::<SessionObj, _>(self.path.as_str())).await?;
         Ok(())
     }
 }
@@ -549,14 +549,14 @@ impl PromptObj {
         // Adding fails only for an invalid path; it is cleaned up like a prompt
         // dropped with its client while the object was being added, which is
         // no longer tracked and so is removed again (dropping what it holds).
-        let added = change_tree(|| server.at(path.as_str(), obj())).await;
+        let added = daemon.change_tree(|| server.at(path.as_str(), obj())).await;
         let tracked = added.is_ok() && {
             let mut prompts = lock(&daemon.prompts);
             prompts.iter_mut().find(|p| p.seq == seq).map(|e| e.registered = true).is_some()
         };
         if !tracked {
             lock(&daemon.prompts).retain(|p| p.seq != seq);
-            let _ = change_tree(|| server.remove::<PromptObj, _>(path.as_str())).await;
+            let _ = daemon.change_tree(|| server.remove::<PromptObj, _>(path.as_str())).await;
             let dismissed = SecretError::Failed("the prompt was dismissed".into());
             return Err(added.err().map_or(dismissed, SecretError::ZBus));
         }
@@ -581,14 +581,14 @@ impl PromptObj {
         if let Ok(iface) = server.interface::<_, PromptObj>(path).await {
             drop(lock(&iface.get().await.action).take());
         }
-        let _ = change_tree(|| server.remove::<PromptObj, _>(path)).await;
+        let _ = daemon.change_tree(|| server.remove::<PromptObj, _>(path)).await;
     }
 
     async fn finish(daemon: Arc<Daemon>, path: String, dismissed: bool, result: OwnedVariant) {
         lock(&daemon.prompts).retain(|p| p.path != path);
         let _ = PromptObj::completed(&emitter(daemon.conn(), &path), dismissed, result).await;
         let server = daemon.conn().object_server();
-        let _ = change_tree(|| server.remove::<PromptObj, _>(path.as_str())).await;
+        let _ = daemon.change_tree(|| server.remove::<PromptObj, _>(path.as_str())).await;
     }
 }
 
@@ -835,6 +835,7 @@ pub(crate) mod tests {
     use crate::daemon::{Gate, SESSIONS_PER_OWNER, SESSIONS_TOTAL};
     use crate::keyring::Keyring;
     use crate::prompter::Prompter;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
     use zbus::Connection;
     use zbus::export::futures_core::Stream;
@@ -1319,6 +1320,59 @@ pub(crate) mod tests {
             assert!(in_time(ended).await.unwrap());
         }
         assert_answers(&peer).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_change_of_the_object_tree_tries_at_a_time() {
+        let prompter = Prompter::new("false", Duration::from_secs(1));
+        let backend = Arc::new(MemoryBackend::new("pw"));
+        let d = Daemon::new(Keyring::new(None, None), backend, prompter, Config::default());
+        // No permit: the tree while a property set waits.
+        let tree = Arc::new(tokio::sync::Semaphore::new(0));
+        let trying = Arc::new(());
+        let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let changes: Vec<_> = (0..20)
+            .map(|_| {
+                let (d, tree, trying, most) = (d.clone(), tree.clone(), Arc::downgrade(&trying), most.clone());
+                tokio::spawn(async move {
+                    d.change_tree(async || {
+                        let _mine = trying.upgrade();
+                        most.fetch_max(trying.strong_count() - 1, Ordering::Relaxed);
+                        drop(tree.acquire().await.unwrap());
+                    })
+                    .await;
+                })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(changes.iter().all(|c| !c.is_finished()));
+        tree.add_permits(1);
+        for change in changes {
+            tokio::time::timeout(Duration::from_secs(60), change).await.unwrap().unwrap();
+        }
+        assert_eq!(most.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn many_calls_that_wait_for_a_property_set_all_end() {
+        let (d, peer) = daemon_on_a_socket(&[]).await;
+        let (_, item) = session_item(&d, &peer, b"s").await;
+        let gate = d.session_gate.lock().await;
+        let set = set_label(&peer, item.as_str(), ITEM);
+        a_moment().await;
+        let opening: Vec<_> = (0..SESSIONS_PER_OWNER - 1)
+            .map(|_| calling(&peer, SERVICE_PATH, SERVICE, "OpenSession", ("plain", Variant::from(""))))
+            .collect();
+        a_moment().await;
+        for _ in 0..5 {
+            assert_answers(&peer).await;
+        }
+        assert!(opening.iter().all(|o| !o.is_finished()), "they wait for the setter");
+        drop(gate);
+        for ended in std::iter::once(set).chain(opening) {
+            assert!(in_time(ended).await.unwrap());
+        }
+        assert_eq!(lock(&d.sessions).len(), SESSIONS_PER_OWNER);
     }
 
     #[tokio::test]

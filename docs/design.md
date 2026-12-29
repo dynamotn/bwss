@@ -921,6 +921,9 @@ a pull that holds the change lock (§5.6) or for the server. So:
   alone, which a method of the same object that waits for the tree never lets go.
 - Adding or removing an object never stands in line for the tree, where it would
   hold up every later call: it tries for 50 ms, then lets the calls through for 200 ms.
+  One change tries at a time, the others wait for their turn: many trying one
+  after another would leave the calls no gap. A try may be given up only while
+  zbus's `object-manager` feature is off.
 - What still waits for such a setter to end: calls that need a new object or
   remove one (`OpenSession`, `CreateItem`, `CreateCollection`, deleting, a new
   prompt). Everything else is answered. A lock waits at most one second for the

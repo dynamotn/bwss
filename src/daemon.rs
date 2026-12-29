@@ -266,19 +266,6 @@ fn confirm_line_text(caller: &str, action: &str, label: &str) -> String {
     )
 }
 
-/// Makes a `change` of zbus's object tree. zbus keeps the tree locked while it
-/// reads or sets a property, and setting one can wait for the user or for a
-/// pull. A change that waited in line for that lock would hold up every later
-/// call, so it only tries, again and again, and lets the calls through between.
-pub async fn change_tree<F: Future>(change: impl Fn() -> F) -> F::Output {
-    loop {
-        if let Ok(done) = tokio::time::timeout(Duration::from_millis(50), change()).await {
-            return done;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
-
 pub struct OpenSession {
     pub seq: u64,
     pub owner: String,
@@ -301,6 +288,9 @@ pub struct Daemon {
     unpublished: std::sync::Mutex<VecDeque<Diff>>,
     /// Held while `unpublished` is worked off, one change after the other.
     publishing: Mutex<()>,
+    /// Held by the one change of the object tree that tries (`change_tree`).
+    /// Taken last, after `publishing` and `registered`; no property needs it.
+    tree_turn: Mutex<()>,
     counter: AtomicU64,
     /// Bumped by every `lock`: an unlock that saw it change meanwhile is dropped.
     locks: AtomicU64,
@@ -354,6 +344,7 @@ impl Daemon {
             registered: Mutex::new(BTreeSet::new()),
             unpublished: std::sync::Mutex::new(VecDeque::new()),
             publishing: Mutex::new(()),
+            tree_turn: Mutex::new(()),
             counter: AtomicU64::new(1),
             locks: AtomicU64::new(0),
             last_activity: std::sync::Mutex::new(Instant::now()),
@@ -427,6 +418,26 @@ impl Daemon {
 
     // --- object tree ---------------------------------------------------------
 
+    /// Makes a `change` of zbus's object tree. zbus keeps the tree locked while it
+    /// reads or sets a property, and setting one can wait for the user or for a
+    /// pull. A change that waited in line for that lock would hold up every later
+    /// call, so it only tries, again and again, and lets the calls through between.
+    /// One change tries at a time: many, one after another, would leave no gap.
+    ///
+    /// Giving up a try is safe only while zbus's `object-manager` feature is off:
+    /// `at` and `remove` then wait for nothing but the lock. With it they go on to
+    /// send signals after the change, so a `remove` given up there may have removed
+    /// the object already, and the next try would fail.
+    pub async fn change_tree<F: Future>(&self, change: impl Fn() -> F) -> F::Output {
+        let _turn = self.tree_turn.lock().await;
+        loop {
+            if let Ok(done) = tokio::time::timeout(Duration::from_millis(50), change()).await {
+                return done;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
     /// Makes the exported objects match the keyring.
     pub async fn sync_objects(self: &Arc<Self>) -> zbus::Result<()> {
         // Taken before the keyring is read: an older reading applied after a
@@ -448,10 +459,10 @@ impl Daemon {
         for path in registered.difference(&wanted).cloned().collect::<Vec<_>>() {
             match parse_path(&path) {
                 Some((_, Some(_))) => {
-                    change_tree(|| server.remove::<ItemObj, _>(path.as_str())).await?;
+                    self.change_tree(|| server.remove::<ItemObj, _>(path.as_str())).await?;
                 }
                 _ => {
-                    change_tree(|| server.remove::<CollectionObj, _>(path.as_str())).await?;
+                    self.change_tree(|| server.remove::<CollectionObj, _>(path.as_str())).await?;
                 }
             }
             registered.remove(&path);
@@ -461,11 +472,14 @@ impl Daemon {
             let Some((c, item)) = parse_path(&path) else { continue };
             match item {
                 Some(i) => {
-                    change_tree(|| server.at(path.as_str(), ItemObj { daemon: self.clone(), id: i.clone() })).await?;
+                    self.change_tree(|| server.at(path.as_str(), ItemObj { daemon: self.clone(), id: i.clone() }))
+                        .await?;
                 }
                 None => {
-                    change_tree(|| server.at(path.as_str(), CollectionObj { daemon: self.clone(), id: c.clone() }))
-                        .await?;
+                    self.change_tree(|| {
+                        server.at(path.as_str(), CollectionObj { daemon: self.clone(), id: c.clone() })
+                    })
+                    .await?;
                 }
             }
             registered.insert(path);
@@ -676,7 +690,7 @@ impl Daemon {
     pub async fn remove_owned(&self, (sessions, prompts): (Vec<String>, Vec<String>)) {
         let server = self.conn().object_server();
         for p in sessions {
-            let _ = change_tree(|| server.remove::<crate::dbus::SessionObj, _>(p.as_str())).await;
+            let _ = self.change_tree(|| server.remove::<crate::dbus::SessionObj, _>(p.as_str())).await;
         }
         for p in prompts {
             crate::dbus::PromptObj::cancel(self, &p).await;
