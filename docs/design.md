@@ -908,6 +908,23 @@ own pinentry, so no password crosses the bus; throttled like a failed
 password, which Secret Service prompts (`Service.Unlock` then `Prompt`) are not), `UnlockWithPassword(s)`, `Lock()`, `Sync()` and
 `Status() -> (b, u, s)`.
 
+Object tree. zbus keeps its object tree locked for the whole of a property Get
+or Set, and a setter of `Label` or `Attributes` can wait for the user (§6), for
+a pull that holds the change lock (§5.6) or for the server. So:
+
+- Nothing a property needs may wait for the tree. Every change of the keyring
+  leaves what to export and signal in one queue, in the order of the changes;
+  creating, deleting, refreshing and unlocking wait until it is worked off,
+  changing an item does not, so its reply can come before `ItemChanged`.
+- Interface methods never take `&mut self`: zbus locks that interface for it
+  alone, which a method of the same object that waits for the tree never lets go.
+- Adding or removing an object never stands in line for the tree, where it would
+  hold up every later call: it tries for 50 ms, then lets the calls through for 200 ms.
+- What still waits for such a setter to end: calls that need a new object or
+  remove one (`OpenSession`, `CreateItem`, `CreateCollection`, deleting, a new
+  prompt). Everything else is answered. A lock waits at most one second for the
+  bus, after everything is locked, and so does a shutdown.
+
 `UnlockWithPassword` is refused, before the password is tried, unless the
 caller (identified as in §6) runs the daemon's own executable
 (`current_exe()`, canonical paths, ` (deleted)` ignored): it exists for

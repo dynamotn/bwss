@@ -3749,3 +3749,27 @@ async fn a_queued_new_registry_note_the_server_refuses_is_dropped() {
     assert!(!v.snapshot().await.collections.iter().any(|c| c.id == "work"), "the view goes back");
     assert!(!v.fake.with(|s| s.sync["ciphers"].as_array().unwrap().iter().any(|c| c["type"] == 2)), "no note");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_property_set_that_finds_its_item_gone_ends() {
+    use crate::dbus::tests::{assert_answers, in_time, put_on_a_socket, set_label};
+    let user = SymmetricKey::generate(&OsRandom).unwrap();
+    let (fake, config, creds, paths, _dir) = server(vec![hand_marked(&user, "c1", "gh")], &user);
+    let b = Arc::new(BitwardenBackend::new(&config, creds, &paths).unwrap());
+    let prompter = crate::prompter::Prompter::new("false", std::time::Duration::from_secs(1));
+    let config = Config { acl: crate::config::AclMode::Off, ..Config::default() };
+    let d = crate::daemon::Daemon::new(crate::keyring::Keyring::new(None, None), b, prompter, config);
+    let peer = put_on_a_socket(&d, &[]).await;
+    let service = crate::dbus::ServiceObj { daemon: d.clone() };
+    d.conn().object_server().at(crate::daemon::SERVICE_PATH, service).await.unwrap();
+    d.unlock_with_password(PASSWORD).await.unwrap();
+    // Purged elsewhere: the setter finds out, and its own object goes.
+    fake.with(|s| {
+        s.rev += 1;
+        s.sync["ciphers"].as_array_mut().unwrap().clear();
+    });
+    let set = set_label(&peer, &crate::daemon::item_path("login", "gh"), "org.freedesktop.Secret.Item");
+    assert!(!in_time(set).await.unwrap(), "there is nothing left to rename");
+    assert!(d.keyring.lock().await.item("gh").is_none());
+    assert_answers(&peer).await;
+}

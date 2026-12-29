@@ -1,6 +1,6 @@
 //! Shared daemon state and the operations behind the D-Bus objects.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -266,6 +266,19 @@ fn confirm_line_text(caller: &str, action: &str, label: &str) -> String {
     )
 }
 
+/// Makes a `change` of zbus's object tree. zbus keeps the tree locked while it
+/// reads or sets a property, and setting one can wait for the user or for a
+/// pull. A change that waited in line for that lock would hold up every later
+/// call, so it only tries, again and again, and lets the calls through between.
+pub async fn change_tree<F: Future>(change: impl Fn() -> F) -> F::Output {
+    loop {
+        if let Ok(done) = tokio::time::timeout(Duration::from_millis(50), change()).await {
+            return done;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 pub struct OpenSession {
     pub seq: u64,
     pub owner: String,
@@ -283,6 +296,11 @@ pub struct Daemon {
     pub prompts: std::sync::Mutex<Vec<PromptEntry>>,
     /// The paths of the exported collections and items.
     pub registered: Mutex<BTreeSet<String>>,
+    /// Changes of the keyring that `publish` has not shown yet. Each is added
+    /// under the keyring lock, so they are in the order they were made.
+    unpublished: std::sync::Mutex<VecDeque<Diff>>,
+    /// Held while `unpublished` is worked off, one change after the other.
+    publishing: Mutex<()>,
     counter: AtomicU64,
     /// Bumped by every `lock`: an unlock that saw it change meanwhile is dropped.
     locks: AtomicU64,
@@ -300,7 +318,7 @@ pub struct Daemon {
     /// The same for the items of the session collection: they live in memory
     /// only, so their changes never wait for the server behind `write_gate`.
     /// The two are never held together.
-    session_gate: Mutex<()>,
+    pub session_gate: Mutex<()>,
     /// The processes behind the bus names that called.
     identities: Identities,
     /// Where this device's ACL confirmations are kept (`None`: memory only).
@@ -334,6 +352,8 @@ impl Daemon {
             sessions: std::sync::Mutex::new(HashMap::new()),
             prompts: std::sync::Mutex::new(Vec::new()),
             registered: Mutex::new(BTreeSet::new()),
+            unpublished: std::sync::Mutex::new(VecDeque::new()),
+            publishing: Mutex::new(()),
             counter: AtomicU64::new(1),
             locks: AtomicU64::new(0),
             last_activity: std::sync::Mutex::new(Instant::now()),
@@ -428,10 +448,10 @@ impl Daemon {
         for path in registered.difference(&wanted).cloned().collect::<Vec<_>>() {
             match parse_path(&path) {
                 Some((_, Some(_))) => {
-                    server.remove::<ItemObj, _>(path.as_str()).await?;
+                    change_tree(|| server.remove::<ItemObj, _>(path.as_str())).await?;
                 }
                 _ => {
-                    server.remove::<CollectionObj, _>(path.as_str()).await?;
+                    change_tree(|| server.remove::<CollectionObj, _>(path.as_str())).await?;
                 }
             }
             registered.remove(&path);
@@ -441,10 +461,11 @@ impl Daemon {
             let Some((c, item)) = parse_path(&path) else { continue };
             match item {
                 Some(i) => {
-                    server.at(path.as_str(), ItemObj { daemon: self.clone(), id: i }).await?;
+                    change_tree(|| server.at(path.as_str(), ItemObj { daemon: self.clone(), id: i.clone() })).await?;
                 }
                 None => {
-                    server.at(path.as_str(), CollectionObj { daemon: self.clone(), id: c }).await?;
+                    change_tree(|| server.at(path.as_str(), CollectionObj { daemon: self.clone(), id: c.clone() }))
+                        .await?;
                 }
             }
             registered.insert(path);
@@ -467,10 +488,35 @@ impl Daemon {
         changed.iter().all(|(c, i)| registered.contains(&item_path(c, i)))
     }
 
-    /// Updates exported objects and tells clients what changed.
-    pub async fn publish(self: &Arc<Self>, diff: Diff) {
+    /// Leaves `diff` to the next `publish`. Called with the keyring locked, by
+    /// whoever made the change.
+    fn changed(&self, diff: Diff) {
         // No bus yet (tests): nothing to export or signal.
-        let Some(conn) = self.conn.get() else { return };
+        if self.conn.get().is_some() {
+            lock(&self.unpublished).push_back(diff);
+        }
+    }
+
+    /// Updates exported objects and tells clients what changed, for every
+    /// change made so far. It waits for zbus's object tree, which zbus keeps
+    /// locked while it reads or sets a property: nothing a property needs may
+    /// wait for this, and what a setter runs calls `publish_later`.
+    pub async fn publish(self: &Arc<Self>) {
+        let _turn = self.publishing.lock().await;
+        loop {
+            let next = lock(&self.unpublished).pop_front();
+            let (Some(diff), Some(conn)) = (next, self.conn.get()) else { return };
+            self.publish_one(conn, diff).await;
+        }
+    }
+
+    /// `publish` in a task of its own.
+    fn publish_later(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let d = self.clone();
+        tokio::spawn(async move { d.publish().await })
+    }
+
+    async fn publish_one(self: &Arc<Self>, conn: &Connection, diff: Diff) {
         if !self.objects_match(&diff).await
             && let Err(e) = self.sync_objects().await
         {
@@ -511,11 +557,11 @@ impl Daemon {
             self.forget_keys().await;
             return Err(BackendError::Locked);
         }
-        let diff = keyring.load(snap);
+        self.changed(keyring.load(snap));
         drop(keyring);
         self.prune_confirmations().await;
         self.touch();
-        self.publish(diff).await;
+        self.publish().await;
         tracing::info!("keyring unlocked");
         Ok(())
     }
@@ -600,6 +646,12 @@ impl Daemon {
     /// password still being asked for may unlock the keyring, but nothing
     /// the client asked for runs.
     pub async fn drop_owner(&self, owner: &str) {
+        self.remove_owned(self.forget_owner(owner)).await;
+    }
+
+    /// The part of `drop_owner` that waits for nothing: the paths of the
+    /// sessions and prompts left for `remove_owned`.
+    pub fn forget_owner(&self, owner: &str) -> (Vec<String>, Vec<String>) {
         tracing::debug!(owner = %owner, "a client left the bus; dropping its sessions and prompts");
         self.identities.forget(owner);
         let sessions: Vec<String> = {
@@ -617,9 +669,14 @@ impl Daemon {
             prompts.retain(|p| p.owner != owner);
             paths
         };
+        (sessions, prompts)
+    }
+
+    /// Takes these sessions and prompts off the bus.
+    pub async fn remove_owned(&self, (sessions, prompts): (Vec<String>, Vec<String>)) {
         let server = self.conn().object_server();
         for p in sessions {
-            let _ = server.remove::<crate::dbus::SessionObj, _>(p.as_str()).await;
+            let _ = change_tree(|| server.remove::<crate::dbus::SessionObj, _>(p.as_str())).await;
         }
         for p in prompts {
             crate::dbus::PromptObj::cancel(self, &p).await;
@@ -675,18 +732,26 @@ impl Daemon {
 
     pub async fn lock(self: &Arc<Self>) {
         self.locks.fetch_add(1, Ordering::SeqCst);
-        let before = {
+        let was_unlocked = {
             let mut k = self.keyring.lock().await;
-            let before = k.is_unlocked().then(|| k.item_refs());
-            k.lock();
-            before
+            let was_unlocked = k.is_unlocked();
+            if was_unlocked {
+                let before = k.item_refs();
+                k.lock();
+                let after: BTreeSet<(String, String)> = k.item_refs().into_iter().collect();
+                let deleted = before.into_iter().filter(|r| !after.contains(r)).collect();
+                self.changed(Diff { deleted, ..Default::default() });
+            }
+            was_unlocked
         };
         // Even when the keyring is not unlocked: an unlock in flight may hold keys.
         self.forget_keys().await;
-        let Some(before) = before else { return };
-        let after: BTreeSet<(String, String)> = self.keyring.lock().await.item_refs().into_iter().collect();
-        let diff = Diff { deleted: before.into_iter().filter(|r| !after.contains(r)).collect(), ..Default::default() };
-        self.publish(diff).await;
+        if !was_unlocked {
+            return;
+        }
+        // Everything is locked by now. A property set that waits for the user
+        // can keep the object tree for minutes: no lock or shutdown waits for that.
+        let _ = tokio::time::timeout(Duration::from_secs(1), self.publish_later()).await;
         tracing::info!("keyring locked");
     }
 
@@ -728,6 +793,7 @@ impl Daemon {
             }
         };
         self.show(gate, locks, snap).await;
+        self.publish().await;
     }
 
     /// Takes over what the backend shows, when it changed by more than the
@@ -736,22 +802,22 @@ impl Daemon {
         let locks = self.locks.load(Ordering::SeqCst);
         let snap = self.backend.view_changes().await.unwrap_or_default();
         self.show(gate, locks, snap).await;
+        self.publish_later();
     }
 
     /// Replaces the keyring with `snap`, read under the write gate `gate`
-    /// when `locks` was the count of locks.
-    async fn show(self: &Arc<Self>, gate: MutexGuard<'_, ()>, locks: u64, snap: Option<Snapshot>) {
+    /// when `locks` was the count of locks. The caller publishes.
+    async fn show(&self, gate: MutexGuard<'_, ()>, locks: u64, snap: Option<Snapshot>) {
         let Some(snap) = snap else { return };
         let mut keyring = self.keyring.lock().await;
         // Read before a lock that came in meanwhile: loading it would unlock again.
         if self.locks.load(Ordering::SeqCst) != locks || !keyring.is_unlocked() {
             return;
         }
-        let diff = keyring.load(snap);
+        self.changed(keyring.load(snap));
         drop(keyring);
         self.prune_confirmations().await;
         drop(gate);
-        self.publish(diff).await;
     }
 
     /// Passes on the result of a backend write. One that failed can have
@@ -1138,7 +1204,7 @@ impl Daemon {
         // The item found last, and the answers about its history.
         let mut last = Vec::new();
         let mut answers = Vec::new();
-        let (id, is_new) = loop {
+        let path = loop {
             let (gate, found) = self.permit(self.gate(collection), (caller, "replace"), find, &mut agreed).await?;
             if found != last {
                 answers.clear();
@@ -1163,17 +1229,20 @@ impl Daemon {
             if is_new && collection != SESSION_COLLECTION && item.acl.iter().any(|a| a == caller) {
                 self.remember(&item.id, caller, Mark::Confirmed).await;
             }
-            let id = item.id.clone();
-            if !self.keyring.lock().await.upsert(item) {
+            let path = op(&item_path(collection, &item.id));
+            let r = vec![(collection.to_owned(), item.id.clone())];
+            let mut keyring = self.keyring.lock().await;
+            if !keyring.upsert(item) {
                 return Err(locked_during_write());
             }
-            break (id, is_new);
+            self.changed(if is_new {
+                Diff { created: r, ..Default::default() }
+            } else {
+                Diff { changed: r, ..Default::default() }
+            });
+            break path;
         };
-        let path = op(&item_path(collection, &id));
-        let r = vec![(collection.to_owned(), id)];
-        let diff =
-            if is_new { Diff { created: r, ..Default::default() } } else { Diff { changed: r, ..Default::default() } };
-        self.publish(diff).await;
+        self.publish().await;
         self.touch();
         Ok(path)
     }
@@ -1189,7 +1258,7 @@ impl Daemon {
     ) -> SResult<()> {
         let mut agreed = BTreeSet::new();
         let mut answers = Vec::new();
-        let changed = loop {
+        loop {
             let one = |_: &Keyring| Ok(vec![id.to_owned()]);
             let (gate, _) = self.permit(self.gate_of(id).await, (caller, action), one, &mut agreed).await?;
             let mut item = self.unlocked_item(id).await?;
@@ -1197,12 +1266,15 @@ impl Daemon {
             item.modified = now();
             let Some((_gate, item)) = self.store(gate, &item, &mut answers).await? else { continue };
             let r = (item.collection.clone(), item.id.clone());
-            if !self.keyring.lock().await.upsert(item) {
+            let mut keyring = self.keyring.lock().await;
+            if !keyring.upsert(item) {
                 return Err(locked_during_write());
             }
-            break r;
-        };
-        self.publish(Diff { changed: vec![changed], ..Default::default() }).await;
+            self.changed(Diff { changed: vec![r], ..Default::default() });
+            break;
+        }
+        // The setters of Label and Attributes run this.
+        self.publish_later();
         self.touch();
         Ok(())
     }
@@ -1221,9 +1293,13 @@ impl Daemon {
             let deleted = self.backend.delete_item(&item).await;
             (gate, ()) = self.written(gate, deleted).await?;
         }
-        self.keyring.lock().await.remove(id);
+        {
+            let mut keyring = self.keyring.lock().await;
+            keyring.remove(id);
+            self.changed(Diff { deleted: vec![(item.collection.clone(), item.id.clone())], ..Default::default() });
+        }
         drop(gate);
-        self.publish(Diff { deleted: vec![(item.collection.clone(), item.id.clone())], ..Default::default() }).await;
+        self.publish().await;
         Ok(())
     }
 
@@ -1235,9 +1311,13 @@ impl Daemon {
         let created = self.backend.create_collection(label).await;
         let (gate, c) = self.written(gate, created).await?;
         let id = c.id.clone();
-        self.keyring.lock().await.add_collection(c);
+        {
+            let mut keyring = self.keyring.lock().await;
+            keyring.add_collection(c);
+            self.changed(Diff { collections_created: vec![id.clone()], ..Default::default() });
+        }
         drop(gate);
-        self.publish(Diff { collections_created: vec![id.clone()], ..Default::default() }).await;
+        self.publish().await;
         Ok(op(&collection_path(&id)))
     }
 
@@ -1255,14 +1335,17 @@ impl Daemon {
         let (gate, authorized) = self.permit(&self.write_gate, (caller, "delete"), items, &mut BTreeSet::new()).await?;
         let deleted = self.backend.delete_collection(id, &authorized).await;
         let (gate, ()) = self.written(gate, deleted).await?;
-        let gone = self.keyring.lock().await.remove_collection(id);
+        {
+            let mut keyring = self.keyring.lock().await;
+            let gone = keyring.remove_collection(id);
+            self.changed(Diff {
+                deleted: gone.into_iter().map(|i| (id.to_owned(), i)).collect(),
+                collections_deleted: vec![id.to_owned()],
+                ..Default::default()
+            });
+        }
         drop(gate);
-        self.publish(Diff {
-            deleted: gone.into_iter().map(|i| (id.to_owned(), i)).collect(),
-            collections_deleted: vec![id.to_owned()],
-            ..Default::default()
-        })
-        .await;
+        self.publish().await;
         Ok(())
     }
 }

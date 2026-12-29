@@ -1,4 +1,7 @@
 //! The org.freedesktop.Secret.* interfaces. Thin wrappers over `Daemon`.
+//!
+//! No method takes `&mut self`: zbus would lock the object's interface for it
+//! alone, and a property setter waits for that with the object tree locked.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -9,7 +12,7 @@ use zeroize::Zeroizing;
 use crate::backend::runner::own_attributes;
 use crate::daemon::{
     Daemon, NewItem, OpenSession, PROMPTS_PER_OWNER, PromptEntry, PromptSlot, SERVICE_PATH, SResult, SecretError,
-    WireSecret, collection_path, emitter, item_path, no_prompt, op, parse_path, prompt_slot,
+    WireSecret, change_tree, collection_path, emitter, item_path, no_prompt, op, parse_path, prompt_slot,
 };
 use crate::fields::PREFIX;
 use crate::model::{Attributes, LOGIN_COLLECTION, SESSION_COLLECTION};
@@ -231,17 +234,18 @@ async fn open_tracked_session(
     }
     let server = daemon.conn().object_server();
     for p in dropped {
-        let _ = server.remove::<SessionObj, _>(p.as_str()).await;
+        let _ = change_tree(|| server.remove::<SessionObj, _>(p.as_str())).await;
     }
     #[cfg(test)]
     daemon.before_adding().await;
     // Adding fails only for an invalid path; it is cleaned up like a session
     // that was evicted or dropped with its client while the object was being
     // added, which is no longer tracked and so must not stay on the bus.
-    let added = server.at(path.as_str(), SessionObj { daemon: daemon.clone(), path: path.clone() }).await;
+    let session = || SessionObj { daemon: daemon.clone(), path: path.clone() };
+    let added = change_tree(|| server.at(path.as_str(), session())).await;
     if added.is_err() || !lock(&daemon.sessions).contains_key(&path) {
         lock(&daemon.sessions).remove(&path);
-        let _ = server.remove::<SessionObj, _>(path.as_str()).await;
+        let _ = change_tree(|| server.remove::<SessionObj, _>(path.as_str())).await;
         let closed = SecretError::Failed("the session was closed while opening".into());
         return Err(added.err().map_or(closed, SecretError::ZBus));
     }
@@ -302,7 +306,7 @@ impl CollectionObj {
     }
 
     #[zbus(property)]
-    async fn set_label(&mut self, value: String) -> zbus::fdo::Result<()> {
+    async fn set_label(&self, value: String) -> zbus::fdo::Result<()> {
         // Kept locally until the next refresh: the registry keeps the label a
         // collection was created with.
         self.daemon.keyring.lock().await.set_collection_label(&self.id, &value);
@@ -399,7 +403,7 @@ impl ItemObj {
 
     #[zbus(property)]
     async fn set_attributes(
-        &mut self,
+        &self,
         value: HashMap<String, String>,
         #[zbus(header)] header: Option<Header<'_>>,
     ) -> zbus::fdo::Result<()> {
@@ -418,7 +422,7 @@ impl ItemObj {
     }
 
     #[zbus(property)]
-    async fn set_label(&mut self, value: String, #[zbus(header)] header: Option<Header<'_>>) -> zbus::fdo::Result<()> {
+    async fn set_label(&self, value: String, #[zbus(header)] header: Option<Header<'_>>) -> zbus::fdo::Result<()> {
         self.edit(header, "rename", move |i| i.label.clone_from(&value)).await
     }
 
@@ -470,7 +474,7 @@ impl SessionObj {
             }
             sessions.remove(&self.path);
         }
-        server.remove::<SessionObj, _>(self.path.as_str()).await?;
+        change_tree(|| server.remove::<SessionObj, _>(self.path.as_str())).await?;
         Ok(())
     }
 }
@@ -537,25 +541,22 @@ impl PromptObj {
         if let Some(entry) = victim {
             PromptObj::dismiss_pending(daemon, &entry.path).await;
         }
-        let obj = PromptObj {
-            daemon: daemon.clone(),
-            path: path.clone(),
-            action: Arc::new(std::sync::Mutex::new(Some(action))),
-        };
+        let action = Arc::new(std::sync::Mutex::new(Some(action)));
+        let obj = || PromptObj { daemon: daemon.clone(), path: path.clone(), action: action.clone() };
         #[cfg(test)]
         daemon.before_adding().await;
         let server = daemon.conn().object_server();
         // Adding fails only for an invalid path; it is cleaned up like a prompt
         // dropped with its client while the object was being added, which is
         // no longer tracked and so is removed again (dropping what it holds).
-        let added = server.at(path.as_str(), obj).await;
+        let added = change_tree(|| server.at(path.as_str(), obj())).await;
         let tracked = added.is_ok() && {
             let mut prompts = lock(&daemon.prompts);
             prompts.iter_mut().find(|p| p.seq == seq).map(|e| e.registered = true).is_some()
         };
         if !tracked {
             lock(&daemon.prompts).retain(|p| p.seq != seq);
-            let _ = server.remove::<PromptObj, _>(path.as_str()).await;
+            let _ = change_tree(|| server.remove::<PromptObj, _>(path.as_str())).await;
             let dismissed = SecretError::Failed("the prompt was dismissed".into());
             return Err(added.err().map_or(dismissed, SecretError::ZBus));
         }
@@ -580,13 +581,14 @@ impl PromptObj {
         if let Ok(iface) = server.interface::<_, PromptObj>(path).await {
             drop(lock(&iface.get().await.action).take());
         }
-        let _ = server.remove::<PromptObj, _>(path).await;
+        let _ = change_tree(|| server.remove::<PromptObj, _>(path)).await;
     }
 
     async fn finish(daemon: Arc<Daemon>, path: String, dismissed: bool, result: OwnedVariant) {
         lock(&daemon.prompts).retain(|p| p.path != path);
         let _ = PromptObj::completed(&emitter(daemon.conn(), &path), dismissed, result).await;
-        let _ = daemon.conn().object_server().remove::<PromptObj, _>(path.as_str()).await;
+        let server = daemon.conn().object_server();
+        let _ = change_tree(|| server.remove::<PromptObj, _>(path.as_str())).await;
     }
 }
 
@@ -768,7 +770,11 @@ async fn watch_departures(daemon: &Arc<Daemon>) -> zbus::Result<()> {
                 continue;
             }
             if args.new_owner().is_none() {
-                daemon.drop_owner(name).await;
+                // Not awaited: while this loop waits for the object tree, the
+                // signals pile up until zbus stops reading the connection.
+                let owned = daemon.forget_owner(name);
+                let daemon = daemon.clone();
+                tokio::spawn(async move { daemon.remove_owned(owned).await });
             } else {
                 // A new connection (a unique name never changes owner): pin
                 // its process now, not at its first call.
@@ -782,7 +788,7 @@ async fn watch_departures(daemon: &Arc<Daemon>) -> zbus::Result<()> {
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "tests")]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn entry(path: &str, owner: &str) -> PromptEntry {
@@ -845,10 +851,10 @@ mod tests {
         }
     }
 
-    /// An unlocked daemon (memory backend) on one end of a socket pair. The
-    /// other end plays the bus driver, with the names in `gone` no longer on
-    /// the bus, and gets the daemon's signals.
-    async fn daemon_on_a_socket(gone: &[&str]) -> (Arc<Daemon>, Connection) {
+    /// Puts `d` on one end of a socket pair. The other end, returned, plays the
+    /// bus driver, with the names in `gone` no longer on the bus, and gets the
+    /// daemon's signals.
+    pub(crate) async fn put_on_a_socket(d: &Arc<Daemon>, gone: &[&str]) -> Connection {
         let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
         a.set_nonblocking(true).unwrap();
         b.set_nonblocking(true).unwrap();
@@ -861,6 +867,12 @@ mod tests {
         // An object from the start: an object server that starts later misses the calls before it.
         let conn = zbus::connection::Builder::unix_stream(b).p2p().serve_at("/", Driver { gone: vec![] }).build();
         let (peer, conn) = tokio::try_join!(peer, conn).unwrap();
+        d.set_connection(conn);
+        peer
+    }
+
+    /// An unlocked daemon (memory backend) put on a socket.
+    async fn daemon_on_a_socket(gone: &[&str]) -> (Arc<Daemon>, Connection) {
         let backend = Arc::new(MemoryBackend::new("pw"));
         let d = Daemon::new(
             Keyring::new(None, None),
@@ -868,7 +880,7 @@ mod tests {
             Prompter::new("false", Duration::from_secs(1)),
             Config::default(),
         );
-        d.set_connection(conn);
+        let peer = put_on_a_socket(&d, gone).await;
         d.unlock_with_password("pw").await.unwrap();
         (d, peer)
     }
@@ -1120,9 +1132,11 @@ mod tests {
         d.keyring.lock().await.upsert(mail);
         let mail = item_path(LOGIN_COLLECTION, "mail");
         d.update_item(&wifi_id, (git, "change"), |i| i.label = "Wi-Fi".into()).await.unwrap();
+        d.publish().await;
         assert!(!on_bus::<ItemObj>(&d, &mail).await, "no walk");
         // Its own change does add it: the client is told about an object that is there.
         d.update_item("mail", (git, "change"), |i| i.label = "Mail".into()).await.unwrap();
+        d.publish().await;
         assert!(on_bus::<ItemObj>(&d, &mail).await);
     }
 
@@ -1213,6 +1227,153 @@ mod tests {
             let reply = call(&peer, SERVICE_PATH, SERVICE, "SearchItems", &query).await;
             let (unlocked, _): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) = reply.body().deserialize().unwrap();
             assert_eq!(unlocked, expected);
+        }
+    }
+
+    /// A call the peer makes, in a task of its own: whether it succeeded.
+    fn calling<B>(
+        peer: &Connection,
+        path: &str,
+        interface: &'static str,
+        method: &'static str,
+        body: B,
+    ) -> tokio::task::JoinHandle<bool>
+    where
+        B: serde::Serialize + zbus::wire::DynamicType + Send + Sync + 'static,
+    {
+        let (peer, path) = (peer.clone(), path.to_owned());
+        tokio::spawn(async move { peer.call_method(None::<&str>, path, Some(interface), method, &body).await.is_ok() })
+    }
+
+    /// Sets the property Label of `interface` at `path`.
+    pub(crate) fn set_label(peer: &Connection, path: &str, interface: &'static str) -> tokio::task::JoinHandle<bool> {
+        let body = (interface, "Label", Variant::from("renamed"));
+        calling(peer, path, "org.freedesktop.DBus.Properties", "Set", body)
+    }
+
+    /// `op`, or a failed test when it hangs.
+    pub(crate) async fn in_time<T>(op: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(5), op).await.unwrap()
+    }
+
+    /// Whether the service still answers.
+    pub(crate) async fn assert_answers(peer: &Connection) {
+        assert!(in_time(calling(peer, SERVICE_PATH, SERVICE, "ReadAlias", ("default",))).await.unwrap());
+    }
+
+    /// Long enough for a call to get as far as it can.
+    async fn a_moment() {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    #[tokio::test]
+    async fn a_property_set_beside_a_change_of_the_object_tree_ends() {
+        let (d, peer) = daemon_on_a_socket(&[]).await;
+        let (session, item) = session_item(&d, &peer, b"s").await;
+        let collection = collection_path(SESSION_COLLECTION);
+        let create = || {
+            let props = HashMap::from([(PROP_ITEM_LABEL, Variant::from("new"))]);
+            calling(&peer, &collection, COLLECTION, "CreateItem", (props, wire_secret(&session, b"s"), false))
+        };
+        // Each method waits before it changes the tree; the setter comes in between.
+        for (deletes, (path, interface)) in [
+            (false, (item.as_str(), ITEM)),
+            // On the object whose method runs, zbus locks the interface too.
+            (false, (collection.as_str(), COLLECTION)),
+            (true, (item.as_str(), ITEM)),
+        ] {
+            let registered = d.registered.lock().await;
+            let method = if deletes { calling(&peer, item.as_str(), ITEM, "Delete", ()) } else { create() };
+            a_moment().await;
+            let set = set_label(&peer, path, interface);
+            a_moment().await;
+            drop(registered);
+            assert!(in_time(method).await.unwrap());
+            assert_eq!(in_time(set).await.unwrap(), !deletes, "a deleted item has no label to set");
+            assert_answers(&peer).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_property_set_that_waits_holds_up_no_other_call_and_no_lock() {
+        let (d, peer) = daemon_on_a_socket(&[]).await;
+        let (_, item) = session_item(&d, &peer, b"s").await;
+        // As behind a pull, or while the user is asked.
+        let gate = d.session_gate.lock().await;
+        let set = set_label(&peer, item.as_str(), ITEM);
+        a_moment().await;
+        let opening = calling(&peer, SERVICE_PATH, SERVICE, "OpenSession", ("plain", Variant::from("")));
+        let creating = tokio::spawn({
+            let d = d.clone();
+            async move { d.create_collection("Work").await.is_ok() }
+        });
+        a_moment().await;
+        for _ in 0..3 {
+            assert_answers(&peer).await;
+        }
+        in_time(d.lock()).await;
+        assert!(!d.keyring.lock().await.is_unlocked());
+        assert!(!set.is_finished() && !opening.is_finished() && !creating.is_finished(), "they wait for the setter");
+        drop(gate);
+        for ended in [set, opening, creating] {
+            assert!(in_time(ended).await.unwrap());
+        }
+        assert_answers(&peer).await;
+    }
+
+    #[tokio::test]
+    async fn clients_that_leave_while_a_property_set_waits_do_not_stop_the_connection() {
+        let (d, peer) = daemon_on_a_socket(&[]).await;
+        let (_, item) = session_item(&d, &peer, b"s").await;
+        watch_departures(&d).await.unwrap();
+        let (_, held) = open_tracked_session(&d, "plain", &[], ":1.7".into()).await.unwrap();
+        let gate = d.session_gate.lock().await;
+        let set = set_label(&peer, item.as_str(), ITEM);
+        a_moment().await;
+        // More than zbus queues for one stream before it stops reading the socket.
+        for n in 7..200 {
+            let left = format!(":1.{n}");
+            let bus = "org.freedesktop.DBus";
+            let signal = zbus::Message::signal("/org/freedesktop/DBus", bus, "NameOwnerChanged");
+            // zbus takes it from the bus driver only.
+            let signal = signal.sender(bus).build(&(left.as_str(), left.as_str(), "")).unwrap();
+            in_time(peer.send(&signal)).await.unwrap();
+        }
+        a_moment().await;
+        assert!(!lock(&d.sessions).contains_key(&held), "the signals were read");
+        assert_answers(&peer).await;
+        drop(gate);
+        assert!(in_time(set).await.unwrap());
+        in_time(async {
+            while on_bus::<SessionObj>(&d, &held).await {
+                a_moment().await;
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn changes_are_signalled_in_their_order() {
+        let (d, peer) = daemon_on_a_socket(&[]).await;
+        let (_, item) = session_item(&d, &peer, b"s").await;
+        let id = parse_path(item.as_str()).unwrap().1.unwrap();
+        let mut signals = zbus::MessageStream::from(&peer);
+        let registered = d.registered.lock().await;
+        for label in ["a", "b", "c"] {
+            in_time(d.update_item(&id, ("/usr/bin/git", "change"), |i| i.label = label.into())).await.unwrap();
+        }
+        let deleting = calling(&peer, item.as_str(), ITEM, "Delete", ());
+        a_moment().await;
+        drop(registered);
+        assert!(in_time(deleting).await.unwrap());
+        for member in ["ItemChanged", "ItemChanged", "ItemChanged", "ItemDeleted"] {
+            let signal = loop {
+                let msg = in_time(next_message(&mut signals)).await;
+                if msg.header().message_type() == zbus::message::Type::Signal {
+                    break msg;
+                }
+            };
+            assert_eq!(signal.header().member().unwrap().as_str(), member);
         }
     }
 }
