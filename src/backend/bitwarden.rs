@@ -2537,16 +2537,14 @@ mod tests {
         let user = ck();
         let old = legacy_queue(&user);
         std::fs::write(&q.path, &old).unwrap();
-        // The private write goes through this temporary name: a directory
-        // there makes it fail, even for root.
-        std::fs::create_dir(crate::fsutil::temp_path(&q.path)).unwrap();
+        crate::fsutil::make_unwritable(&q.path);
         assert_eq!(load(&q, &user).unwrap().len(), 1);
         assert_eq!(std::fs::read(&q.path).unwrap(), old);
         assert!(!crate::config::flag_set(&q.flag), "not moved yet: the window stays for the next try");
         // Nor when the old file cannot be kept first.
-        std::fs::remove_dir(crate::fsutil::temp_path(&q.path)).unwrap();
+        crate::fsutil::make_writable(&q.path);
         std::fs::remove_file(v3_backup(&q.path)).unwrap();
-        std::fs::create_dir(crate::fsutil::temp_path(&v3_backup(&q.path))).unwrap();
+        crate::fsutil::make_unwritable(&v3_backup(&q.path));
         assert_eq!(load(&q, &user).unwrap().len(), 1);
         assert_eq!(std::fs::read(&q.path).unwrap(), old);
         assert!(!crate::config::flag_set(&q.flag));

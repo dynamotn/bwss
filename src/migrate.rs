@@ -719,11 +719,10 @@ mod tests {
         assert!(e.contains(&h.paths.config.display().to_string()), "{e}");
         assert!(h.paths.legacy_config.exists());
 
-        // The temporary file of the replace cannot be created: the error
-        // names the file, and no old file is renamed.
+        // The error names the file, and no old file is renamed.
         let h = home();
         h.legacy("email = \"me@example.org\"\n");
-        std::fs::create_dir_all(crate::fsutil::temp_path(&h.paths.config)).unwrap();
+        crate::fsutil::make_unwritable(&h.paths.config);
         let e = format!("{:#}", h.run(false).unwrap_err());
         assert!(e.contains(&h.paths.config.display().to_string()), "{e}");
         assert!(h.paths.legacy_config.exists());

@@ -671,10 +671,8 @@ async fn a_change_that_cannot_be_kept_on_disk_is_refused() {
     let k = SymmetricKey::generate(&OsRandom).unwrap();
     let v = vault(vec![hand_marked(&k, "c1", "gh")], k).await;
     v.fake.with(|s| s.down = true);
-    // The private write goes through this temporary name: a directory there
-    // makes it fail, for any user.
     let queue = v.dir.join("state/queue.json");
-    std::fs::create_dir_all(crate::fsutil::temp_path(&queue)).unwrap();
+    crate::fsutil::make_unwritable(&queue);
     let item = ItemData { label: "Queued".into(), ..v.item_offline("gh").await };
     let result = v.backend.put_item(&item).await;
     assert!(
@@ -1113,10 +1111,10 @@ async fn a_queued_question_waits_for_bwss_answer() {
     v.backend.answer_queued("gh", first, Some(HistoryAnswer::WriteToLogin)).await.unwrap();
     // A cancel that cannot be kept on disk leaves the change queued, in memory too.
     let file = v.dir.join("state/queue.json");
-    std::fs::create_dir_all(crate::fsutil::temp_path(&file)).unwrap();
+    crate::fsutil::make_unwritable(&file);
     assert!(matches!(v.backend.answer_queued("x", first, None).await, Err(BackendError::Unavailable(_))));
     assert_eq!(v.queued().await, 3);
-    std::fs::remove_dir(crate::fsutil::temp_path(&file)).unwrap();
+    crate::fsutil::make_writable(&file);
     v.backend.answer_queued("x", first, None).await.unwrap();
     assert_eq!(v.queue_sizes().await, (2, 2), "x had only its value to change: nothing is left of it");
     v.backend.answer_queued("y", first, Some(HistoryAnswer::KeepSeparate)).await.unwrap();
@@ -1158,11 +1156,11 @@ async fn a_cancelled_queued_answer_keeps_the_other_changes() {
 
     // An answer that cannot be kept on disk is not kept in memory either.
     let queue = v.dir.join("state/queue.json");
-    std::fs::create_dir_all(crate::fsutil::temp_path(&queue)).unwrap();
+    crate::fsutil::make_unwritable(&queue);
     let err = v.backend.answer_queued("gh", first, None).await.unwrap_err();
     assert!(matches!(&err, BackendError::Unavailable(m) if m.contains("cannot be kept on disk")), "{err}");
     assert_eq!(v.backend.queued_question("gh").await.unwrap(), Some(first), "still asked");
-    std::fs::remove_dir(crate::fsutil::temp_path(&queue)).unwrap();
+    crate::fsutil::make_writable(&queue);
 
     v.backend.answer_queued("gh", first, None).await.unwrap();
     assert_eq!(v.queue_sizes().await, (1, 1), "the label change stays");
@@ -1255,10 +1253,9 @@ async fn a_write_record_belongs_to_its_cipher() {
 async fn write_records_that_cannot_be_kept_ask_again() {
     let k = SymmetricKey::generate(&OsRandom).unwrap();
     let v = vault(vec![hand_marked(&k, "c1", "gh")], k).await;
-    // The records live in the queue file: a directory where its temporary
-    // copy goes makes writing it fail, for any user.
-    let blocker = crate::fsutil::temp_path(&v.dir.join("state/queue.json"));
-    std::fs::create_dir_all(&blocker).unwrap();
+    // The records live in the queue file.
+    let queue = v.dir.join("state/queue.json");
+    crate::fsutil::make_unwritable(&queue);
     let item = ItemData { secret: Zeroizing::new(b"new".to_vec()), ..v.item_offline("gh").await };
     let err = v.backend.put_item(&item).await.unwrap_err();
     assert!(matches!(err, BackendError::Ask(HistoryQuestion::FirstWriteBack)), "{err}");
@@ -1266,7 +1263,7 @@ async fn write_records_that_cannot_be_kept_ask_again() {
     v.backend.put_item_answered(&item, Some(answer)).await.unwrap();
     assert!(v.backend.state.lock().await.as_ref().unwrap().records["gh"].confirmed, "kept in memory");
     // Not on disk: after a restart the next write asks again.
-    std::fs::remove_dir(&blocker).unwrap();
+    crate::fsutil::make_writable(&queue);
     v.backend.lock().await;
     v.backend.unlock(PASSWORD).await.unwrap();
     assert!(v.backend.state.lock().await.as_ref().unwrap().records.is_empty());
@@ -1337,11 +1334,11 @@ async fn collection_changes_queue_only_behind_collection_changes() {
     assert_eq!(v.fake.count("POST", "/api/ciphers"), 0);
     // A collection change that cannot be kept on disk is refused.
     let queue = v.dir.join("state/queue.json");
-    std::fs::create_dir_all(crate::fsutil::temp_path(&queue)).unwrap();
+    crate::fsutil::make_unwritable(&queue);
     let err = v.backend.create_collection("Play").await.unwrap_err();
     assert!(matches!(&err, BackendError::Unavailable(m) if m.contains("cannot be queued on disk")), "{err}");
     assert_eq!(v.queued().await, 3);
-    std::fs::remove_dir(crate::fsutil::temp_path(&queue)).unwrap();
+    crate::fsutil::make_writable(&queue);
     v.backend.refresh().await.unwrap();
     assert_eq!(v.queue_sizes().await, (0, 0));
     let ids: Vec<_> = v.snapshot().await.collections.into_iter().map(|c| c.id).collect();
@@ -2146,8 +2143,7 @@ async fn a_cache_that_cannot_be_written_does_not_stop_the_unlock() {
     v.backend.lock().await;
     let cache = v.dir.join("cache/sync.json");
     std::fs::remove_file(&cache).unwrap();
-    // The private write goes through this temporary name.
-    std::fs::create_dir_all(crate::fsutil::temp_path(&cache)).unwrap();
+    crate::fsutil::make_unwritable(&cache);
     assert_eq!(v.backend.unlock(PASSWORD).await.unwrap().items.len(), 1);
     assert!(!cache.exists(), "no offline copy was made");
 }
@@ -2849,7 +2845,7 @@ async fn a_weakened_kdf_is_refused_until_accepted() {
 
     // An offer that cannot be kept still refuses the unlock.
     accept_kdf(&storage, CoreKdf::Pbkdf2 { iterations: 10_000 }, &v.origin()).await.unwrap();
-    std::fs::create_dir_all(crate::fsutil::temp_path(&v.dir.join("tool-state/core/kdf-offered"))).unwrap();
+    crate::fsutil::make_unwritable(&v.dir.join("tool-state/core/kdf-offered"));
     v.backend.lock().await;
     assert!(matches!(v.backend.unlock(PASSWORD).await, Err(BackendError::KdfWeakened { .. })));
     assert!(crate::kdf_accept(&storage, &v.origin(), async |_| Ok(true)).await.is_err());
@@ -3016,7 +3012,7 @@ async fn a_key_change_that_cannot_reset_says_so() {
     std::fs::create_dir_all(v.dir.join("state")).unwrap();
     std::fs::write(v.dir.join("state/queue.json"), "{}").unwrap();
     std::fs::create_dir_all(v.dir.join("tool-state/acl-confirmed/full")).unwrap();
-    std::fs::create_dir_all(crate::fsutil::temp_path(&core.join("user-key-id"))).unwrap();
+    crate::fsutil::make_unwritable(&core.join("user-key-id"));
     v.backend.unlock(PASSWORD).await.unwrap();
     let status = v.backend.describe().await;
     assert!(status.contains("the write queue could not be set aside"), "{status}");
