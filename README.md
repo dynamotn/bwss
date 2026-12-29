@@ -58,7 +58,7 @@ release: build it from source ([below](#unlock-at-login-with-pam_bwss)).
 
 ```sh
 ARCH=x86_64            # or aarch64
-VERSION=v1.0.0-rc.1
+VERSION=v1.0.0-rc.2
 BASE=https://github.com/dynamotn/bwss/releases/download/$VERSION
 curl -LO "$BASE/bwss-$ARCH-linux-musl.tar.gz"
 curl -LO "$BASE/bwss-$ARCH-linux-musl.tar.gz.sha256"
@@ -398,7 +398,7 @@ bwss? See [upgrading](docs/reference.md#upgrading-from-the-folder-based-bwss).
 
 ## Status
 
-bwss is at its first release candidate, **v1.0.0-rc.1**. It is
+bwss is a release candidate, **v1.0.0-rc.2**. It is
 tested, but not yet battle-tested: try it before you trust it with secrets
 you cannot recover from Bitwarden itself.
 
