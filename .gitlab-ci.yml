@@ -151,7 +151,8 @@ coverage:
     - file target/release/bwss
     - strip target/release/bwss
     - mkdir -p dist
-    - tar -C target/release -czf "dist/bwss-$ARCH-linux-musl.tar.gz" bwss
+    - cp target/release/bwss .
+    - tar -czf "dist/bwss-$ARCH-linux-musl.tar.gz" bwss contrib
     - (cd dist && sha256sum "bwss-$ARCH-linux-musl.tar.gz" > "bwss-$ARCH-linux-musl.tar.gz.sha256")
     - |
       if [ -n "$CI_COMMIT_TAG" ]; then

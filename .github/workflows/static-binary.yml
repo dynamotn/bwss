@@ -34,7 +34,8 @@ jobs:
             file target/release/bwss
             strip target/release/bwss
             mkdir -p dist
-            tar -C target/release -czf "dist/bwss-$ARCH-linux-musl.tar.gz" bwss
+            cp target/release/bwss .
+            tar -czf "dist/bwss-$ARCH-linux-musl.tar.gz" bwss contrib
             cd dist && sha256sum ./*.tar.gz > "bwss-$ARCH-linux-musl.tar.gz.sha256"'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:

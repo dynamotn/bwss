@@ -51,7 +51,8 @@ Bitwarden client and in the keyring of every other machine running bwss.
 Prebuilt static binaries for x86_64 and aarch64 are published on the
 [GitHub releases page](https://github.com/dynamotn/bwss/releases). Each
 release has `bwss-<arch>-linux-musl.tar.gz` (`<arch>` is `x86_64` or
-`aarch64`, no version in the name), holding only the `bwss` binary, and a
+`aarch64`, no version in the name), holding the `bwss` binary and the
+`contrib/` files step 3 installs, and a
 `bwss-<arch>-linux-musl.tar.gz.sha256` next to it. `pam_bwss` is not in the
 release: build it from source ([below](#unlock-at-login-with-pam_bwss)).
 
@@ -108,7 +109,8 @@ bwss login --client-id user.xxxxxxxx     # asks for the client_secret
 
 Free the bus name first if gnome-keyring or KWallet holds it (see
 [Replace gnome-keyring or KWallet](#replace-gnome-keyring-or-kwallet)),
-then install the systemd unit and the D-Bus activation file:
+then, in the same directory as step 1, install the systemd unit and the
+D-Bus activation file:
 
 ```sh
 install -Dm644 contrib/bwss.service ~/.config/systemd/user/bwss.service
