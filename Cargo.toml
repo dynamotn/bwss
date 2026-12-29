@@ -40,7 +40,7 @@ base64 = "0.23.1"
 bytes = "1.12.1"
 cbc = { version = "0.2.1", features = ["alloc", "zeroize"] }
 clap = { version = "4.6.7", features = ["derive"] }
-dybw-core = { git = "https://gitlab.com/dynamo-tools/dybw-core.git", rev = "928e7f999a8cbc6ef4ae44e2438e182507e8bea6" }
+dybw-core = { git = "https://gitlab.com/dynamo-tools/dybw-core.git", rev = "8dbf9f5f9a02368ff63cc350386df3e9f007c441" }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
 hex = "0.4.3"
 hkdf = "0.13.0"

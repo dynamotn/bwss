@@ -308,7 +308,15 @@ fn write_failure(e: WriteError, cid: &str) -> Failure {
         WriteError::Ask(q) => Failure::Ask(q),
         WriteError::Uninspectable(why) => Failure::Wait(format!("{cid}: {}", uninspectable_text(why))),
         WriteError::Crypto(_) => Failure::Wait(format!("{cid}: the item cannot be read")),
-        e @ (WriteError::Unsupported | WriteError::BadClock) => Failure::Wait(format!("{cid}: {e}")),
+        // From `OutOfDate` on, only a vault client's writes give these, which bwss never makes: keep the change.
+        e @ (WriteError::Unsupported
+        | WriteError::BadClock
+        | WriteError::OutOfDate
+        | WriteError::NotALogin
+        | WriteError::PasswordHidden
+        | WriteError::NotesHeldByTool
+        | WriteError::NameRequired
+        | WriteError::BadUriMatch) => Failure::Wait(format!("{cid}: {e}")),
         e @ (WriteError::TooLong | WriteError::NotesTaken | WriteError::ReadOnly | WriteError::BinaryNotSupported) => {
             Failure::Permanent { why: write_text(&e), cid: None }
         }
@@ -1518,9 +1526,19 @@ mod tests {
         assert!(matches!(write_failure(WriteError::Ask(q), "c"), Failure::Ask(got) if got == q));
         let f = write_failure(WriteError::Uninspectable(Uninspectable::Value), "c3");
         assert!(matches!(&f, Failure::Wait(why) if why == "c3: a value cannot be decrypted"), "{f:?}");
+        assert_eq!(uninspectable_text(Uninspectable::NotSshKey), "it is not an SSH key");
         let f = write_failure(WriteError::Crypto(CryptoError::BadMac), "c9");
         assert!(matches!(&f, Failure::Wait(why) if why == "c9: the item cannot be read"), "{f:?}");
-        for e in [WriteError::Unsupported, WriteError::BadClock] {
+        for e in [
+            WriteError::Unsupported,
+            WriteError::BadClock,
+            WriteError::OutOfDate,
+            WriteError::NotALogin,
+            WriteError::PasswordHidden,
+            WriteError::NotesHeldByTool,
+            WriteError::NameRequired,
+            WriteError::BadUriMatch,
+        ] {
             let text = format!("c: {e}");
             assert!(matches!(&write_failure(e, "c"), Failure::Wait(why) if *why == text), "{text}");
         }

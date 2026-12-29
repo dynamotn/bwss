@@ -534,8 +534,8 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "dybw-core"
-version = "0.1.0"
-source = "git+https://gitlab.com/dynamo-tools/dybw-core.git?rev=928e7f999a8cbc6ef4ae44e2438e182507e8bea6#928e7f999a8cbc6ef4ae44e2438e182507e8bea6"
+version = "1.0.0-rc.1"
+source = "git+https://gitlab.com/dynamo-tools/dybw-core.git?rev=8dbf9f5f9a02368ff63cc350386df3e9f007c441#8dbf9f5f9a02368ff63cc350386df3e9f007c441"
 dependencies = [
  "aes",
  "aes-gcm",

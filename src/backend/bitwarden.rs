@@ -321,6 +321,7 @@ pub(super) fn uninspectable_text(why: Uninspectable) -> &'static str {
         Uninspectable::NewerFormat => "it uses an encryption format this bwss cannot read",
         Uninspectable::Blob => "its sealed item cannot be opened",
         Uninspectable::TooLarge => "it is larger than any item bwss reads",
+        Uninspectable::NotSshKey => "it is not an SSH key",
     }
 }
 
