@@ -297,6 +297,10 @@ pub struct Daemon {
     /// Never held while the user is asked. Taken after `confirm_gate` and
     /// before `confirmed` and `keyring`; `lock` does not wait for it.
     write_gate: Mutex<()>,
+    /// The same for the items of the session collection: they live in memory
+    /// only, so their changes never wait for the server behind `write_gate`.
+    /// The two are never held together.
+    session_gate: Mutex<()>,
     /// The processes behind the bus names that called.
     identities: Identities,
     /// Where this device's ACL confirmations are kept (`None`: memory only).
@@ -337,6 +341,7 @@ impl Daemon {
             failure_gate: Mutex::new(()),
             confirm_gate: Mutex::new(()),
             write_gate: Mutex::new(()),
+            session_gate: Mutex::new(()),
             identities: Identities::default(),
             acl_state_path: OnceLock::new(),
             confirmed: Mutex::new(None),
@@ -813,6 +818,18 @@ impl Daemon {
         }
     }
 
+    /// The gate that serializes changes of the items in `collection`.
+    fn gate(&self, collection: &str) -> &Mutex<()> {
+        if collection == SESSION_COLLECTION { &self.session_gate } else { &self.write_gate }
+    }
+
+    /// The gate for changes of item `id`, which never moves to or from the
+    /// session collection. For an unknown one either will do.
+    async fn gate_of(&self, id: &str) -> &Mutex<()> {
+        let k = self.keyring.lock().await;
+        self.gate(k.item(id).map_or(LOGIN_COLLECTION, |i| &i.collection))
+    }
+
     /// Takes `gate` once `caller` may `action` every item that `find` names.
     /// That is settled under the gate, as a line that allowed it can be revoked
     /// while the caller waits: each item needs a line that counts now, or the
@@ -846,7 +863,7 @@ impl Daemon {
     }
 
     /// Stores `item` in the backend (a session item stays in memory) and gives
-    /// the write gate back with the item to keep, which is the backend's: the
+    /// its gate back with the item to keep, which is the backend's: the
     /// next change of an item kept as sent would undo what was merged in. When
     /// the write raises a history question (ADR 0016), the gate is released,
     /// the user's answer is added to `answers`, and `None` tells the caller to
@@ -1122,7 +1139,7 @@ impl Daemon {
         let mut last = Vec::new();
         let mut answers = Vec::new();
         let (id, is_new) = loop {
-            let (gate, found) = self.permit(&self.write_gate, (caller, "replace"), find, &mut agreed).await?;
+            let (gate, found) = self.permit(self.gate(collection), (caller, "replace"), find, &mut agreed).await?;
             if found != last {
                 answers.clear();
             }
@@ -1174,7 +1191,7 @@ impl Daemon {
         let mut answers = Vec::new();
         let changed = loop {
             let one = |_: &Keyring| Ok(vec![id.to_owned()]);
-            let (gate, _) = self.permit(&self.write_gate, (caller, action), one, &mut agreed).await?;
+            let (gate, _) = self.permit(self.gate_of(id).await, (caller, action), one, &mut agreed).await?;
             let mut item = self.unlocked_item(id).await?;
             f(&mut item);
             item.modified = now();
@@ -1198,7 +1215,7 @@ impl Daemon {
 
     pub async fn delete_item(self: &Arc<Self>, id: &str, caller: &str) -> SResult<()> {
         let one = |_: &Keyring| Ok(vec![id.to_owned()]);
-        let (mut gate, _) = self.permit(&self.write_gate, (caller, "delete"), one, &mut BTreeSet::new()).await?;
+        let (mut gate, _) = self.permit(self.gate_of(id).await, (caller, "delete"), one, &mut BTreeSet::new()).await?;
         let item = self.unlocked_item(id).await?;
         if item.collection != SESSION_COLLECTION {
             let deleted = self.backend.delete_item(&item).await;
@@ -2827,6 +2844,46 @@ mod tests {
         d.authorize(GIT, "x", "read").await.unwrap();
         assert_eq!(pin.confirms(), 3, "allow, remember, and the history question");
         assert_eq!(stored(&backend, "x").await.unwrap().acl, [GIT]);
+    }
+
+    #[tokio::test]
+    async fn session_items_never_wait_for_a_pull() {
+        let backend = Arc::new(TestBackend::new(false, true));
+        let d = daemon_over(&backend, Prompter::new("false", Duration::from_secs(1)), Config::default()).await;
+        backend.gated_refreshes.store(true, Ordering::Relaxed);
+        let refreshing = tokio::spawn({
+            let d = d.clone();
+            async move { d.refresh().await }
+        });
+        backend.entered.notified().await;
+        let create = |label| in_time(d.create_item(SESSION_COLLECTION, new_item(label, false), GIT));
+        let id = |path: OwnedObjectPath| parse_path(path.as_str()).unwrap().1.unwrap();
+        let (kept, gone) = (id(create("kept").await.unwrap()), id(create("gone").await.unwrap()));
+        in_time(rename(&d, &kept, "renamed")).await.unwrap();
+        in_time(d.delete_item(&gone, GIT)).await.unwrap();
+        // The pull, read before all that, takes nothing of it back.
+        backend.release.notify_one();
+        refreshing.await.unwrap();
+        let k = d.keyring.lock().await;
+        assert_eq!(k.item_refs(), [(SESSION_COLLECTION.to_owned(), kept.clone())]);
+        assert_eq!(k.item(&kept).unwrap().label, "renamed");
+    }
+
+    #[tokio::test]
+    async fn two_replacing_creates_make_one_session_item() {
+        let backend = Arc::new(TestBackend::new(false, false));
+        let d = daemon_over(&backend, Prompter::new("false", Duration::from_secs(1)), Config::default()).await;
+        // Both wait for the keyring, then take it in turns.
+        let keyring = d.keyring.lock().await;
+        let create = || {
+            let d = d.clone();
+            tokio::spawn(async move { d.create_item(SESSION_COLLECTION, new_item("s", true), GIT).await })
+        };
+        let (first, second) = (create(), create());
+        settle().await;
+        drop(keyring);
+        assert_eq!(first.await.unwrap().unwrap(), second.await.unwrap().unwrap());
+        assert_eq!(d.keyring.lock().await.item_refs().len(), 1);
     }
 
     #[tokio::test]
