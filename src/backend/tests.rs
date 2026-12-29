@@ -2597,6 +2597,23 @@ async fn a_secret_merged_into_a_label_write_is_served_and_never_put_back() {
 }
 
 #[tokio::test]
+async fn what_a_grant_merged_in_is_announced() {
+    use crate::dbus::tests::{in_time, next_signal, put_on_a_socket};
+    let t = TwoDevices::new().await;
+    let peer = put_on_a_socket(&t.d, &[]).await;
+    t.d.sync_objects().await.unwrap();
+    let mut signals = zbus::MessageStream::from(&peer);
+    t.set_secret_elsewhere(b"new").await;
+    // A setter may be what asked: the grant must not wait for the bus.
+    let busy = t.d.registered.lock().await;
+    in_time(t.d.grant(SSH, &t.id)).await;
+    drop(busy);
+    let path = crate::daemon::item_path("login", &t.id);
+    assert_eq!(in_time(next_signal(&mut signals)).await, ("ItemChanged".into(), path));
+    assert_eq!(t.served().await, ("new".to_owned(), vec![GIT.to_owned(), SSH.to_owned()]));
+}
+
+#[tokio::test]
 async fn a_line_revoked_elsewhere_goes_with_the_next_write_and_so_does_its_confirmation() {
     let t = TwoDevices::new().await;
     t.d.grant(SSH, &t.id).await;

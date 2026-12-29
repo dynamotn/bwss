@@ -1129,7 +1129,16 @@ impl Daemon {
             self.remember(item_id, caller, Mark::Confirmed).await;
             match self.store(gate, &updated, &mut answers).await {
                 Ok(Some((_gate, item))) => {
-                    self.keyring.lock().await.upsert(item);
+                    let mut keyring = self.keyring.lock().await;
+                    // The write may have merged in what another device changed.
+                    if keyring.item(item_id).is_some_and(|before| *before != item) {
+                        let r = (item.collection.clone(), item.id.clone());
+                        self.changed(Diff { changed: vec![r], ..Default::default() });
+                    }
+                    keyring.upsert(item);
+                    drop(keyring);
+                    // A setter of Label or Attributes may be what asked for this grant.
+                    self.publish_later();
                     return;
                 }
                 Ok(None) => {}

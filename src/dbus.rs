@@ -892,7 +892,7 @@ pub(crate) mod tests {
     }
 
     /// The next message the peer got, a signal naming one object: (member, path).
-    async fn next_signal(stream: &mut zbus::MessageStream) -> (String, String) {
+    pub(crate) async fn next_signal(stream: &mut zbus::MessageStream) -> (String, String) {
         let msg = next_message(stream).await;
         assert_eq!(msg.header().message_type(), zbus::message::Type::Signal);
         let (path,): (OwnedObjectPath,) = msg.body().deserialize().unwrap();
@@ -1417,6 +1417,17 @@ pub(crate) mod tests {
             assert!(in_time(ended).await.unwrap());
         }
         assert_eq!(lock(&d.sessions).len(), SESSIONS_PER_OWNER);
+    }
+
+    #[tokio::test]
+    async fn a_grant_that_merged_nothing_is_not_announced() {
+        let (d, peer) = daemon_on_a_socket(&[]).await;
+        let mut signals = zbus::MessageStream::from(&peer);
+        let wifi = d.create_item(LOGIN_COLLECTION, item("wifi"), "/usr/bin/git").await.unwrap();
+        assert_eq!(in_time(next_signal(&mut signals)).await, ("ItemCreated".into(), wifi.to_string()));
+        d.grant("/usr/bin/ssh", &parse_path(wifi.as_str()).unwrap().1.unwrap()).await;
+        let mail = d.create_item(LOGIN_COLLECTION, item("mail"), "/usr/bin/git").await.unwrap();
+        assert_eq!(in_time(next_signal(&mut signals)).await, ("ItemCreated".into(), mail.to_string()));
     }
 
     #[tokio::test]

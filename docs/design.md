@@ -916,7 +916,9 @@ a pull that holds the change lock (§5.6) or for the server. So:
 - Nothing a property needs may wait for the tree. Every change of the keyring
   leaves what to export and signal in one queue, in the order of the changes;
   creating, deleting and refreshing wait until it is worked off, changing an
-  item does not, so its reply can come before `ItemChanged`.
+  item does not, so its reply can come before `ItemChanged`. Nor does "Always
+  allow", which signals `ItemChanged` when its write brought back an item that
+  differs from the one served before.
 - Interface methods never take `&mut self`: zbus locks that interface for it
   alone, which a method of the same object that waits for the tree never lets go.
 - Adding or removing an object never stands in line for the tree, where it would
