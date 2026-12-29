@@ -518,9 +518,9 @@ Unchanged from `legacy`:
   oldest session of the client holding the most is closed.
 - Lock on request, after `lock_timeout_minutes` (default 60), and on SIGTERM: keys and
   decrypted items are zeroized, the API session is dropped. A lock always
-  reaches the vault, even while an unlock is in flight; an unlock or a pull
-  that returns after it is dropped, never shown, and a flush stops after
-  the write in flight.
+  reaches the vault, even while an unlock is in flight; an unlock that returns
+  after it is dropped, never shown, a pull is given up at once, and a flush
+  stops after the write in flight.
   `lock_timeout_minutes = 0` turns off the idle lock only.
 - Lock when the machine sleeps or the screen locks (TM-013). bwss listens on
   the system bus to systemd-logind for `Manager.PrepareForSleep(true)` and

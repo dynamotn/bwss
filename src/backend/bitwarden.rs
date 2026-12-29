@@ -973,6 +973,8 @@ pub(crate) struct Bitwarden {
     /// Bumped by every `lock`: an unlock that started before one never
     /// installs its keys.
     pub(super) lock_generation: AtomicU64,
+    /// Told by `lock`: a pull in flight, which can take minutes, is given up.
+    locking: tokio::sync::Notify,
     /// Where dybw-core's client goes, and as which device.
     pub(super) urls: ServerUrls,
     device: DeviceInfo,
@@ -1078,6 +1080,7 @@ impl Bitwarden {
             queue_migrated: paths.queue_key_migrated(),
             queue: Mutex::new(Queue::default()),
             lock_generation: AtomicU64::new(0),
+            locking: tokio::sync::Notify::new(),
             urls: core_urls,
             // As bwss's own client announces itself.
             device: DeviceInfo {
@@ -1464,7 +1467,11 @@ impl Bitwarden {
     /// Reads the vault again and shows it with `queue`; a rollback is held
     /// back unless `accept` lists it (ADR 0019). Returns what is held back.
     pub(super) async fn pull(&self, queue: &Queue, accept: &[Rollback]) -> Result<Vec<Rollback>, BackendError> {
-        let (revision, mut sync) = self.fetch().await.map_err(map_core_api)?;
+        let (revision, mut sync) = tokio::select! {
+            fetched = self.fetch() => fetched.map_err(map_core_api)?,
+            // Its client, dropped with it, logs out.
+            () = self.locking.notified() => return Err(BackendError::Locked),
+        };
         let held = {
             let mut guard = self.state.lock().await;
             let state = guard.as_mut().ok_or(BackendError::Locked)?;
@@ -1601,12 +1608,13 @@ impl Bitwarden {
         self.lock_generation.fetch_add(1, Ordering::SeqCst);
         self.stop_hub();
         *self.state.lock().await = None;
+        self.locking.notify_waiters();
         // A flush in progress clears the queue itself when it finds the
         // keyring locked; never wait for its network calls here.
         if let Ok(mut queue) = self.queue.try_lock() {
             queue.clear();
         }
-        // Waits for a request in flight, then logs out.
+        // Waits for a request in flight (never a pull), then logs out.
         *self.client.lock().await = None;
         // Again: an unlock that finished while this lock waited may have started one.
         self.stop_hub();

@@ -2418,9 +2418,11 @@ async fn lock_during_the_sync_of_a_refresh_clears_the_queue() {
     })
     .await
     .expect("lock drops the keys while the refresh waits on /sync");
+    // A pull can take minutes: neither waits for the server to answer.
+    let ended = async { (refreshing.await.unwrap(), locking.await.unwrap()) };
+    let (refreshed, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), ended).await.expect("both end");
+    assert!(matches!(refreshed, Err(BackendError::Locked)));
     gate.open();
-    assert!(matches!(refreshing.await.unwrap(), Err(BackendError::Locked)));
-    locking.await.unwrap();
     // The queued plaintext left memory with the keys.
     assert!(b.describe().await.contains("0 queued change(s)"));
 }
