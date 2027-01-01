@@ -1,7 +1,7 @@
 //! The org.freedesktop.Secret.* interfaces. Thin wrappers over `Daemon`.
 //!
 //! No method takes `&mut self`: zbus would lock the object's interface for it
-//! alone, and a property setter waits for that with the object tree locked.
+//! alone, and every other call on that object would wait for it.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1308,17 +1308,17 @@ pub(crate) mod tests {
             let d = d.clone();
             async move { d.create_collection("Work").await.is_ok() }
         });
-        a_moment().await;
+        for ended in [opening, creating] {
+            assert!(in_time(ended).await.unwrap());
+        }
         for _ in 0..3 {
             assert_answers(&peer).await;
         }
         in_time(d.lock()).await;
         assert!(!d.keyring.lock().await.is_unlocked());
-        assert!(!set.is_finished() && !opening.is_finished() && !creating.is_finished(), "they wait for the setter");
+        assert!(!set.is_finished(), "it still waits");
         drop(gate);
-        for ended in [set, opening, creating] {
-            assert!(in_time(ended).await.unwrap());
-        }
+        assert!(in_time(set).await.unwrap());
         assert_answers(&peer).await;
     }
 
@@ -1336,12 +1336,7 @@ pub(crate) mod tests {
         let gate = d.session_gate.lock().await;
         let set = set_label(&peer, item.as_str(), ITEM);
         a_moment().await;
-        // It waits for the setter, and what comes after it waits in line.
-        let creating = tokio::spawn({
-            let d = d.clone();
-            async move { d.create_collection("Work").await.is_ok() }
-        });
-        a_moment().await;
+        assert!(in_time(d.create_collection("Work")).await.is_ok());
         in_time(d.lock()).await;
         let mut messages = zbus::MessageStream::from(&peer);
         let call = zbus::Message::method_call(prompt.as_str(), "Prompt");
@@ -1358,11 +1353,9 @@ pub(crate) mod tests {
         assert!(!in_time(completed).await, "unlocked, not dismissed");
         assert!(d.keyring.lock().await.is_unlocked());
         in_time(d.unlock_with_password_throttled("abc100%")).await.unwrap();
-        assert!(!set.is_finished() && !creating.is_finished(), "they still wait");
+        assert!(!set.is_finished(), "it still waits");
         drop(gate);
-        for ended in [set, creating] {
-            assert!(in_time(ended).await.unwrap());
-        }
+        assert!(in_time(set).await.unwrap());
         assert_answers(&peer).await;
     }
 
@@ -1371,7 +1364,7 @@ pub(crate) mod tests {
         let prompter = Prompter::new("false", Duration::from_secs(1));
         let backend = Arc::new(MemoryBackend::new("pw"));
         let d = Daemon::new(Keyring::new(None, None), backend, prompter, Config::default());
-        // No permit: the tree while a property set waits.
+        // No permit: a tree that stays locked.
         let tree = Arc::new(tokio::sync::Semaphore::new(0));
         let trying = Arc::new(());
         let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1398,7 +1391,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn many_calls_that_wait_for_a_property_set_all_end() {
+    async fn many_calls_beside_a_property_set_that_waits_all_end() {
         let (d, peer) = daemon_on_a_socket(&[]).await;
         let (_, item) = session_item(&d, &peer, b"s").await;
         let gate = d.session_gate.lock().await;
@@ -1407,15 +1400,13 @@ pub(crate) mod tests {
         let opening: Vec<_> = (0..SESSIONS_PER_OWNER - 1)
             .map(|_| calling(&peer, SERVICE_PATH, SERVICE, "OpenSession", ("plain", Variant::from(""))))
             .collect();
-        a_moment().await;
-        for _ in 0..5 {
-            assert_answers(&peer).await;
-        }
-        assert!(opening.iter().all(|o| !o.is_finished()), "they wait for the setter");
-        drop(gate);
-        for ended in std::iter::once(set).chain(opening) {
+        for ended in opening {
             assert!(in_time(ended).await.unwrap());
         }
+        assert_answers(&peer).await;
+        assert!(!set.is_finished(), "it still waits");
+        drop(gate);
+        assert!(in_time(set).await.unwrap());
         assert_eq!(lock(&d.sessions).len(), SESSIONS_PER_OWNER);
     }
 

@@ -60,14 +60,14 @@ toml = "1.1.8"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = { version = "1.28.0", features = ["v4"] }
-zbus = { version = "6.9.0", default-features = false, features = ["proxy", "service", "tokio"] }
+zbus = { version = "6.12.0", default-features = false, features = ["proxy", "service", "tokio"] }
 zeroize = { version = "1.9.1", features = ["derive", "serde"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["test-util", "net"] }
 # Tests play the bus driver over a socket pair (acl.rs).
-zbus = { version = "6.9.0", default-features = false, features = ["p2p"] }
+zbus = { version = "6.12.0", default-features = false, features = ["p2p"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1.7", default-features = false, features = ["process"] }

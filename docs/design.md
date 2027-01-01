@@ -909,9 +909,11 @@ own pinentry, so no password crosses the bus; throttled like a failed
 password, which Secret Service prompts (`Service.Unlock` then `Prompt`) are not), `UnlockWithPassword(s)`, `Lock()`, `Sync()` and
 `Status() -> (b, u, s)`.
 
-Object tree. zbus keeps its object tree locked for the whole of a property Get
-or Set, and a setter of `Label` or `Attributes` can wait for the user (§6), for
-a pull that holds the change lock (§5.6) or for the server. So:
+Object tree. A setter of `Label` or `Attributes` can wait for the user (§6), for
+a pull that holds the change lock (§5.6) or for the server. Up to 6.11, zbus
+kept its object tree locked all that time (RUSTSEC-2026-0752); since 6.12, the
+oldest version bwss builds with, it does not. The rules made for the old
+versions still hold:
 
 - Nothing a property needs may wait for the tree. Every change of the keyring
   leaves what to export and signal in one queue, in the order of the changes;
@@ -926,11 +928,10 @@ a pull that holds the change lock (§5.6) or for the server. So:
   One change tries at a time, the others wait for their turn: many trying one
   after another would leave the calls no gap. A try may be given up only while
   zbus's `object-manager` feature is off.
-- What still waits for such a setter to end: calls that need a new object or
-  remove one (`OpenSession`, `CreateItem`, `CreateCollection`, deleting, a new
-  prompt). Everything else is answered. A lock waits at most one second for the
-  bus, after everything is locked, and so do a shutdown and an unlock, which
-  can then end before the objects of new items are there.
+- No call waits for such a setter to end, unless it needs the same change lock.
+  A lock waits at most one second for the bus, after everything is locked, and
+  so do a shutdown and an unlock, which can then end before the objects of new
+  items are there.
 
 `UnlockWithPassword` is refused, before the password is tried, unless the
 caller (identified as in §6) runs the daemon's own executable

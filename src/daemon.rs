@@ -418,11 +418,12 @@ impl Daemon {
 
     // --- object tree ---------------------------------------------------------
 
-    /// Makes a `change` of zbus's object tree. zbus keeps the tree locked while it
-    /// reads or sets a property, and setting one can wait for the user or for a
-    /// pull. A change that waited in line for that lock would hold up every later
-    /// call, so it only tries, again and again, and lets the calls through between.
-    /// One change tries at a time: many, one after another, would leave no gap.
+    /// Makes a `change` of zbus's object tree. Up to 6.11, zbus kept the tree locked
+    /// while it read or set a property, and setting one can wait for the user or for
+    /// a pull (RUSTSEC-2026-0752; docs/design.md §9). A change that waited in line
+    /// for that lock would hold up every later call, so it only tries, again and
+    /// again, and lets the calls through between. One change tries at a time: many,
+    /// one after another, would leave no gap.
     ///
     /// Giving up a try is safe only while zbus's `object-manager` feature is off:
     /// `at` and `remove` then wait for nothing but the lock. With it they go on to
@@ -512,8 +513,8 @@ impl Daemon {
     }
 
     /// Updates exported objects and tells clients what changed, for every
-    /// change made so far. It waits for zbus's object tree, which zbus keeps
-    /// locked while it reads or sets a property: nothing a property needs may
+    /// change made so far. It waits for zbus's object tree, which older versions
+    /// of zbus kept locked while they read or set a property: nothing a property needs may
     /// wait for this, and what a setter runs calls `publish_later`.
     pub async fn publish(self: &Arc<Self>) {
         let _turn = self.publishing.lock().await;
@@ -764,8 +765,8 @@ impl Daemon {
         if !was_unlocked {
             return;
         }
-        // Everything is locked by now. A property set that waits for the user
-        // can keep the object tree for minutes: no lock or shutdown waits for that.
+        // Everything is locked by now. Whatever keeps the object tree or the
+        // bus busy, no lock or shutdown waits for it longer than this.
         let _ = tokio::time::timeout(Duration::from_secs(1), self.publish_later()).await;
         tracing::info!("keyring locked");
     }
